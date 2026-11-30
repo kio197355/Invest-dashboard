@@ -1237,28 +1237,66 @@
     padding: 0 6px;
   }
 
-  .indicator-toggles {
+  .chart-bottom-controls {
     display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-    margin-bottom: 8px;
+    flex-direction: column;
+    gap: 8px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 9px 11px;
+    margin-top: 9px;
   }
 
-  .ind-check {
+  .ctrl-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .ctrl-row-label {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-weight: 800;
+    margin-right: 3px;
+    white-space: nowrap;
+  }
+
+  .toggle-chip {
+    appearance: none;
+    background: var(--bg-base);
+    border: 1px solid var(--border-strong);
+    border-radius: 5px;
+    padding: 4px 9px;
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 800;
+    cursor: pointer;
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 12px;
-    font-weight: 700;
-    color: var(--text-secondary);
-    cursor: pointer;
+    transition: all 0.14s ease;
+    color: #f8fafc;
     user-select: none;
   }
 
-  .ind-check input {
-    accent-color: var(--accent);
-    cursor: pointer;
+  .toggle-chip:hover {
+    border-color: var(--accent);
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .toggle-chip.active {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.28);
+    color: #ffffff;
+  }
+
+  .toggle-chip.off {
+    opacity: 0.38;
+    border-color: var(--border);
+    color: var(--text-muted);
+    text-decoration: line-through;
   }
 
   .dot-swatch {
@@ -1266,19 +1304,7 @@
     width: 8px;
     height: 8px;
     border-radius: 50%;
-  }
-
-  .chart-legend-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 6px 10px;
-    margin-bottom: 9px;
+    flex-shrink: 0;
   }
 
   .ema-chips {
@@ -1291,9 +1317,9 @@
   .ema-chip {
     appearance: none;
     background: var(--bg-base);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-strong);
     border-radius: 4px;
-    padding: 2px 7px;
+    padding: 3px 8px;
     font-size: 11px;
     font-family: var(--font-mono);
     font-weight: 800;
@@ -1305,32 +1331,22 @@
     color: #fff;
   }
 
+  .ema-chip:hover {
+    border-color: var(--accent);
+  }
+
   .ema-chip.off {
     opacity: 0.35;
+    border-color: var(--border);
     text-decoration: line-through;
-  }
-
-  .pattern-legend {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    font-size: 11px;
-    color: var(--text-secondary);
-  }
-
-  .pat-item {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-weight: 700;
   }
 
   .pat-line {
     display: inline-block;
-    width: 14px;
+    width: 12px;
     height: 3px;
     border-radius: 2px;
+    flex-shrink: 0;
   }
 
   .canvas-wrap {
@@ -2429,7 +2445,6 @@
       <div style="display:flex;align-items:center;gap:9px;">
         <span class="brand-dot"></span>
         <span class="brand-title">투자 에이전트 대시보드</span>
-        <span class="brand-sub">OFFLINE</span>
       </div>
       <button type="button" class="sync-cloud-btn mobile-cloud-btn" id="btnCloudSyncMobile" style="display:none;">
         <span>☁️ 기기 동기화</span>
@@ -2734,21 +2749,6 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
     monthly: "월봉",
   };
 
-  const PERIOD_OPTIONS = [
-    { key: "3m",  label: "3개월" },
-    { key: "6m",  label: "6개월" },
-    { key: "1y",  label: "1년" },
-    { key: "3y",  label: "3년" },
-    { key: "5y",  label: "5년" },
-    { key: "all", label: "10년(전체)" },
-  ];
-
-  const PERIOD_BARS = {
-    daily:   { "3m": 63, "6m": 125, "1y": 250, "3y": 750, "5y": 1250, "all": Infinity },
-    weekly:  { "3m": 13, "6m": 26,  "1y": 52,  "3y": 156, "5y": 260,  "all": Infinity },
-    monthly: { "3m": 3,  "6m": 6,   "1y": 12,  "3y": 36,  "5y": 60,   "all": Infinity },
-  };
-
   function fmtNum(v, decimals) {
     if (v === null || v === undefined || Number.isNaN(Number(v))) return "-";
     const n = Number(v);
@@ -2822,14 +2822,16 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
     search: { krx: "", upbit: "" },
     selectedId: { krx: null, upbit: null },
     activeTf: { krx: "weekly", upbit: "weekly" }, // long->weekly, swing->daily
-    activePeriod: { krx: "1y", upbit: "1y" },     // 기본 표시 구간: 최근 1년(일봉 250봉)
     drawMode: { krx: false, upbit: false },
     indicators: {
       ema: true,
       emaEnabled: { 5: true, 15: true, 33: true, 56: true, 112: true, 224: true, 448: true, 896: true },
       ichimoku: true,
-      trendline: true,
       bb: true, // Bollinger Band (20,2) Upper + Lower
+      channel: true,
+      triangle: true,
+      userLines: true,
+      supportResistance: true,
     },
     rrMode: { krx: "budget", upbit: "budget" },
     pfFilter: "all",
@@ -2987,7 +2989,6 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
       filter: state.filter,
       pfFilter: state.pfFilter,
       indicators: state.indicators,
-      activePeriod: state.activePeriod,
     };
     if (storageAvailable) {
       try {
@@ -3017,14 +3018,17 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
       if (prefs.filter.upbit) state.filter.upbit = prefs.filter.upbit;
     }
     if (prefs.pfFilter) state.pfFilter = prefs.pfFilter;
-    if (prefs.activePeriod) {
-      if (prefs.activePeriod.krx) state.activePeriod.krx = prefs.activePeriod.krx;
-      if (prefs.activePeriod.upbit) state.activePeriod.upbit = prefs.activePeriod.upbit;
-    }
     if (prefs.indicators && typeof prefs.indicators === "object") {
-      Object.assign(state.indicators, prefs.indicators);
-      if (prefs.indicators.emaEnabled) {
-        state.indicators.emaEnabled = { ...state.indicators.emaEnabled, ...prefs.indicators.emaEnabled };
+      const ind = prefs.indicators;
+      for (const k of ["ema", "ichimoku", "bb", "channel", "triangle", "userLines", "supportResistance"]) {
+        if (typeof ind[k] === "boolean") state.indicators[k] = ind[k];
+      }
+      if (typeof ind.trendline === "boolean" && typeof ind.channel !== "boolean") {
+        state.indicators.channel = ind.trendline;
+        state.indicators.triangle = ind.trendline;
+      }
+      if (ind.emaEnabled && typeof ind.emaEnabled === "object") {
+        state.indicators.emaEnabled = { ...state.indicators.emaEnabled, ...ind.emaEnabled };
       }
     }
   }
@@ -3085,7 +3089,6 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
         filter: state.filter,
         pfFilter: state.pfFilter,
         indicators: state.indicators,
-        activePeriod: state.activePeriod,
       },
     };
   }
@@ -3455,6 +3458,230 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
     return buckets;
   }
 
+  function computeAutoPatterns(candles, tfKey, existingTrendlines) {
+    const n = candles.length;
+    const result = { channel: null, triangle: null };
+    if (n < 16) return result;
+
+    // 1) 추세 채널 (주요 고점·저점 추세를 연결한 상단·하단 평행 채널)
+    // 10년 전체 화면에서도 한눈에 보이도록 최근 주요 파동 구간(최대 3~5년) 기준으로 평행 채널 산출
+    const chWin = tfKey === "daily" ? Math.min(n, 750) : tfKey === "weekly" ? Math.min(n, 200) : Math.min(n, 72);
+    const chStart = Math.max(0, n - chWin);
+    const seg = candles.slice(chStart);
+    const m = seg.length;
+
+    let minL = Infinity, maxH = -Infinity;
+    for (let i = 0; i < m; i++) {
+      if (seg[i].l < minL) minL = seg[i].l;
+      if (seg[i].h > maxH) maxH = seg[i].h;
+    }
+    const span = Math.max(maxH - minL, seg[m - 1].c * 0.04, 1);
+
+    // 구간을 전반부/후반부로 나누어 주요 저점·고점 연결 기울기(회귀 보조) 산출
+    const mid = Math.floor(m * 0.45);
+    let lo1 = 0, lo2 = mid, hi1 = 0, hi2 = mid;
+    for (let i = 0; i < mid; i++) {
+      if (seg[i].l < seg[lo1].l) lo1 = i;
+      if (seg[i].h > seg[hi1].h) hi1 = i;
+    }
+    for (let i = mid; i < m - 2; i++) {
+      if (seg[i].l < seg[lo2].l) lo2 = i;
+      if (seg[i].h > seg[hi2].h) hi2 = i;
+    }
+
+    const slopeLo = (seg[lo2].l - seg[lo1].l) / Math.max(1, lo2 - lo1);
+    const slopeHi = (seg[hi2].h - seg[hi1].h) / Math.max(1, hi2 - hi1);
+    let slope = (slopeLo + slopeHi) / 2;
+    const x0 = Math.min(lo1, hi1);
+    const x1 = m - 1;
+    const dx = Math.max(1, x1 - x0);
+    const maxSlope = (span * 0.55) / dx;
+    slope = Math.max(-maxSlope, Math.min(maxSlope, slope));
+
+    const slopeRatio = Math.abs(slope * dx) / span;
+    if (slopeRatio < 0.08) {
+      result.channel = {
+        type: "parallel_horizontal",
+        label: "수평 추세 채널",
+        upper: { x1: chStart + x0, y1: maxH, x2: chStart + x1, y2: maxH },
+        lower: { x1: chStart + x0, y1: minL, x2: chStart + x1, y2: minL },
+      };
+    } else {
+      let maxDiff = -Infinity, minDiff = Infinity;
+      for (let i = x0; i < m; i++) {
+        const proj = slope * (i - x0);
+        if (seg[i].h - proj > maxDiff) maxDiff = seg[i].h - proj;
+        if (seg[i].l - proj < minDiff) minDiff = seg[i].l - proj;
+      }
+      result.channel = {
+        type: "parallel_channel",
+        label: slope >= 0 ? "상승 추세 채널" : "하락 추세 채널",
+        upper: { x1: chStart + x0, y1: maxDiff, x2: chStart + x1, y2: maxDiff + slope * dx },
+        lower: { x1: chStart + x0, y1: minDiff, x2: chStart + x1, y2: minDiff + slope * dx },
+      };
+    }
+
+    // 2) 삼각수렴 (고점이 낮아지고 저점이 높아지는 수렴 구간 탐지)
+    const triWin = tfKey === "daily" ? Math.min(n, 420) : tfKey === "weekly" ? Math.min(n, 110) : Math.min(n, 42);
+    const triStart = Math.max(0, n - triWin);
+    const tSeg = candles.slice(triStart);
+    const tm = tSeg.length;
+    const pivotR = Math.max(2, Math.floor(tm * 0.05));
+    const swingHighs = [];
+    const swingLows = [];
+
+    for (let i = pivotR; i < tm - pivotR; i++) {
+      let isH = true, isL = true;
+      for (let k = i - pivotR; k <= i + pivotR; k++) {
+        if (k === i) continue;
+        if (tSeg[k].h > tSeg[i].h) isH = false;
+        if (tSeg[k].l < tSeg[i].l) isL = false;
+      }
+      if (isH) swingHighs.push({ i, v: tSeg[i].h });
+      if (isL) swingLows.push({ i, v: tSeg[i].l });
+    }
+
+    // 가장 최근의 고점 하락(h2 < h1) + 저점 상승(l2 > l1) 수렴 조합 탐색
+    let bestTri = null;
+    for (let a = 0; a < swingHighs.length - 1; a++) {
+      for (let b = swingHighs.length - 1; b > a; b--) {
+        const h1 = swingHighs[a], h2 = swingHighs[b];
+        if (h2.v >= h1.v * 0.995 || h2.i - h1.i < pivotR) continue;
+        for (let c = 0; c < swingLows.length - 1; c++) {
+          for (let d = swingLows.length - 1; d > c; d--) {
+            const l1 = swingLows[c], l2 = swingLows[d];
+            if (l2.v <= l1.v * 1.005 || l2.i - l1.i < pivotR) continue;
+            const startMin = Math.min(h1.i, l1.i);
+            const endMax = Math.max(h2.i, l2.i);
+            if (endMax < tm * 0.55) continue;
+            const uSlope = (h2.v - h1.v) / (h2.i - h1.i);
+            const lSlope = (l2.v - l1.v) / (l2.i - l1.i);
+            const uAtEnd = h1.v + uSlope * (tm - 1 - h1.i);
+            const lAtEnd = l1.v + lSlope * (tm - 1 - l1.i);
+            const uAtStart = h1.v + uSlope * (startMin - h1.i);
+            const lAtStart = l1.v + lSlope * (startMin - l1.i);
+            if (uAtStart > lAtStart && uAtEnd >= lAtEnd * 0.95) {
+              const score = endMax + (tm - startMin) * 0.35;
+              if (!bestTri || score > bestTri.score) {
+                bestTri = {
+                  score,
+                  pattern: {
+                    type: "triangle",
+                    label: "삼각수렴",
+                    upper: { x1: triStart + h1.i, y1: h1.v, x2: triStart + tm - 1, y2: uAtEnd },
+                    lower: { x1: triStart + l1.i, y1: l1.v, x2: triStart + tm - 1, y2: lAtEnd },
+                  },
+                };
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (bestTri) {
+      result.triangle = bestTri.pattern;
+    } else if (Array.isArray(existingTrendlines)) {
+      const existingTri = existingTrendlines.find((p) => p && p.type === "triangle");
+      if (existingTri) result.triangle = existingTri;
+    }
+
+    return result;
+  }
+
+  function computeSupportResistanceLevels(candles) {
+    const n = candles.length;
+    if (n < 15) return [];
+
+    let minL = Infinity, maxH = -Infinity;
+    for (let i = 0; i < n; i++) {
+      if (candles[i].l < minL) minL = candles[i].l;
+      if (candles[i].h > maxH) maxH = candles[i].h;
+    }
+    if (maxH <= minL) return [];
+    const lastClose = candles[n - 1].c;
+    const candidates = [];
+
+    // A) 전고점 / 주요 스윙 고점·저점 탐지
+    const win = Math.max(4, Math.min(25, Math.floor(n * 0.035)));
+    const pivots = [];
+    for (let i = win; i < n - win; i++) {
+      let isHi = true, isLo = true;
+      for (let k = i - win; k <= i + win; k++) {
+        if (k === i) continue;
+        if (candles[k].h > candles[i].h) isHi = false;
+        if (candles[k].l < candles[i].l) isLo = false;
+      }
+      if (isHi) pivots.push({ price: candles[i].h, kind: "high", weight: 1 + (i / n) });
+      if (isLo) pivots.push({ price: candles[i].l, kind: "low", weight: 1 + (i / n) });
+    }
+    // 10년 최고 전고점 추가
+    candidates.push({ price: maxH, kind: "resistance", label: "전고점", score: 5.0 });
+
+    // 근접 피벗 클러스터링 (3.5% 이내)
+    const clusters = [];
+    for (const p of pivots) {
+      let merged = false;
+      for (const cl of clusters) {
+        if (Math.abs(cl.price - p.price) / Math.max(cl.price, 1) <= 0.035) {
+          const totalW = cl.weight + p.weight;
+          cl.price = (cl.price * cl.weight + p.price * p.weight) / totalW;
+          cl.weight = totalW;
+          cl.hits += 1;
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) clusters.push({ price: p.price, kind: p.kind, weight: p.weight, hits: 1 });
+    }
+    clusters.sort((a, b) => (b.hits * 1.5 + b.weight) - (a.hits * 1.5 + a.weight));
+    for (const cl of clusters.slice(0, 8)) {
+      const isRes = cl.price >= lastClose * 1.01;
+      candidates.push({
+        price: cl.price,
+        kind: isRes ? "resistance" : "support",
+        label: isRes ? "저항(전고점)" : "지지선",
+        score: cl.hits * 1.4 + cl.weight,
+      });
+    }
+
+    // B) 거래대금 기반 핵심 매물대 (Volume Profile POC)
+    const binCount = 36;
+    const binStep = (maxH - minL) / binCount;
+    const bins = new Array(binCount).fill(0);
+    for (let i = 0; i < n; i++) {
+      const typical = (candles[i].h + candles[i].l + candles[i].c) / 3;
+      const idx = Math.max(0, Math.min(binCount - 1, Math.floor((typical - minL) / binStep)));
+      bins[idx] += candles[i].v * candles[i].c;
+    }
+    const maxBin = Math.max(...bins, 1);
+    const binRanked = bins
+      .map((val, idx) => ({ idx, val, price: minL + (idx + 0.5) * binStep }))
+      .sort((a, b) => b.val - a.val);
+    let pocAdded = 0;
+    for (const b of binRanked) {
+      if (pocAdded >= 2) break;
+      if (b.val < maxBin * 0.45) break;
+      candidates.push({
+        price: b.price,
+        kind: "volume",
+        label: "핵심 매물대",
+        score: 4.5 + (b.val / maxBin) * 2.0,
+      });
+      pocAdded++;
+    }
+
+    // C) 서로 5% 이상 떨어진 최상위 5개 핵심 레벨 선별 (차트 깔끔하게 유지)
+    candidates.sort((a, b) => b.score - a.score);
+    const selected = [];
+    for (const cand of candidates) {
+      if (selected.length >= 5) break;
+      const tooClose = selected.some((s) => Math.abs(s.price - cand.price) / Math.max(s.price, 1) < 0.055);
+      if (!tooClose) selected.push(cand);
+    }
+    return selected.sort((a, b) => b.price - a.price);
+  }
+
   function getAssetSeries(asset, tfKey) {
     const cacheKey = `${asset.id}__${tfKey}`;
     if (seriesCache.has(cacheKey)) return seriesCache.get(cacheKey);
@@ -3469,7 +3696,10 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
       candles = resampleDailyCandles(dailyNorm, tfKey);
     }
     const ind = computeIndicators(candles);
-    const entry = { candles, ind };
+    const existingTl = (asset.trendlines && asset.trendlines[tfKey]) || [];
+    const autoPatterns = computeAutoPatterns(candles, tfKey, existingTl);
+    const srLevels = computeSupportResistanceLevels(candles);
+    const entry = { candles, ind, autoPatterns, srLevels };
     seriesCache.set(cacheKey, entry);
     return entry;
   }
@@ -3575,13 +3805,15 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
 
       this.candles = opts.candles || [];
       this.trendlines = opts.trendlines || [];
+      this.autoPatterns = opts.autoPatterns || { channel: null, triangle: null };
+      this.srLevels = opts.srLevels || [];
       this.tfLabel = TF_LABELS[this.tfKey] || "일봉";
       this.ind = opts.indicators || computeIndicators(this.candles);
 
-      // Viewport state for zoom & pan (defaults to recent 1 year: 250 daily / 52 weekly / 12 monthly)
+      // Viewport state for zoom & pan (defaults to full 10-year history: fitContent)
       this.viewStart = 0;
       this.viewCount = Math.max(1, this.candles.length);
-      this._setPeriodInternal(opts.initialPeriod || state.activePeriod[this.tabKey] || "1y");
+      this.fitContent();
 
       // Scale cache for mouse/touch-to-price conversion
       this.lastScale = null;
@@ -3671,14 +3903,16 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
       this.canvas.removeEventListener("touchcancel", this._onTouchEnd);
     }
 
-    setData(assetId, tfKey, candles, trendlines, indicators, periodKey) {
+    setData(assetId, tfKey, candles, trendlines, indicators, autoPatterns, srLevels) {
       this.assetId = assetId;
       this.tfKey = tfKey;
       this.tfLabel = TF_LABELS[tfKey] || "일봉";
       this.candles = candles || [];
       this.trendlines = trendlines || [];
+      this.autoPatterns = autoPatterns || { channel: null, triangle: null };
+      this.srLevels = srLevels || [];
       this.ind = indicators || computeIndicators(this.candles);
-      this._setPeriodInternal(periodKey || state.activePeriod[this.tabKey] || "1y");
+      this.fitContent();
       this.hoverIdx = -1;
       this.hoverY = -1;
       this.clearSelection();
@@ -3689,23 +3923,10 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
       this.scheduleDraw();
     }
 
-    _setPeriodInternal(periodKey) {
+    fitContent() {
       const n = this.candles.length;
-      if (n <= 1) {
-        this.viewStart = 0;
-        this.viewCount = Math.max(1, n);
-        return;
-      }
-      const tfTable = PERIOD_BARS[this.tfKey] || PERIOD_BARS.daily;
-      const target = tfTable[periodKey] || tfTable["1y"];
-      this.viewCount = target === Infinity ? n : Math.max(Math.min(12, n), Math.min(n, target));
-      this.viewStart = Math.max(0, n - this.viewCount);
-    }
-
-    applyPeriod(periodKey) {
-      this._setPeriodInternal(periodKey);
-      this.onViewportChange(this.getZoomInfo());
-      this.scheduleDraw();
+      this.viewStart = 0;
+      this.viewCount = Math.max(1, n);
     }
 
     cancelDraftLine() {
@@ -3774,8 +3995,7 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
     }
 
     resetZoom() {
-      this._setPeriodInternal("1y");
-      state.activePeriod[this.tabKey] = "1y";
+      this.fitContent();
       this.onViewportChange(this.getZoomInfo());
       this.scheduleDraw();
     }
@@ -3829,7 +4049,7 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
     }
 
     hitTestUserLine(mx, my, tolerance) {
-      if (!this.lastScale) return -1;
+      if (!this.lastScale || !state.indicators.userLines) return -1;
       const lines = getUserLines(this.assetId, this.tfKey);
       if (lines.length === 0) return -1;
       const tol = tolerance || 10;
@@ -4342,15 +4562,20 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
           for (let i = visStart; i <= visEnd; i++) includeVal(arr[i]);
         }
       }
-      if (state.indicators.trendline) {
-        for (const p of this.trendlines) {
-          if (p.upper) { includeVal(p.upper.y1); includeVal(p.upper.y2); }
-          if (p.lower) { includeVal(p.lower.y1); includeVal(p.lower.y2); }
-        }
+      const activeAutoPatterns = [];
+      if (state.indicators.channel && this.autoPatterns && this.autoPatterns.channel) {
+        activeAutoPatterns.push(this.autoPatterns.channel);
+      }
+      if (state.indicators.triangle && this.autoPatterns && this.autoPatterns.triangle) {
+        activeAutoPatterns.push(this.autoPatterns.triangle);
+      }
+      for (const p of activeAutoPatterns) {
+        if (p.upper) { includeVal(p.upper.y1); includeVal(p.upper.y2); }
+        if (p.lower) { includeVal(p.lower.y1); includeVal(p.lower.y2); }
       }
 
       const range = Math.max(maxP - minP, 1);
-      minP -= range * 0.065;
+      minP = Math.max(0, minP - range * 0.065);
       maxP += range * 0.065;
 
       this.lastScale = { L, minP, maxP };
@@ -4550,9 +4775,72 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
         ctx.restore();
       };
 
-      // 5) Auto Large-Wave Trendlines (ALL overlapping patterns rendered)
-      if (state.indicators.trendline && this.trendlines.length > 0) {
-        this.trendlines.forEach((pat, patIdx) => {
+      // 4.5) Support / Resistance Levels (전고점 · 핵심 매물대 · 주요 지지선)
+      if (state.indicators.supportResistance && Array.isArray(this.srLevels) && this.srLevels.length > 0) {
+        const usedSrLabelYs = [];
+        this.srLevels.forEach((lv) => {
+          const y = priceToY(lv.price);
+          if (y < L.padT - 2 || y > L.padT + L.priceH + 2) return;
+          const isRes = lv.kind === "resistance";
+          const isVol = lv.kind === "volume";
+          const strokeColor = isVol
+            ? "rgba(251, 146, 60, 0.78)"
+            : isRes
+            ? "rgba(248, 113, 113, 0.78)"
+            : "rgba(52, 211, 153, 0.78)";
+          const bgColor = isVol
+            ? "rgba(251, 146, 60, 0.14)"
+            : isRes
+            ? "rgba(239, 68, 68, 0.14)"
+            : "rgba(16, 185, 129, 0.14)";
+
+          ctx.save();
+          if (isVol) {
+            // 매물대 구간을 은은한 수평 띠로 강조
+            ctx.fillStyle = "rgba(251, 146, 60, 0.08)";
+            ctx.fillRect(L.padL, y - 5, L.plotW, 10);
+          }
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = isVol ? 1.5 : 1.25;
+          ctx.setLineDash(isVol ? [8, 4] : [4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(L.padL, Math.round(y) + 0.5);
+          ctx.lineTo(L.padL + L.plotW, Math.round(y) + 0.5);
+          ctx.stroke();
+
+          ctx.setLineDash([]);
+          ctx.font = "bold 10px ui-monospace, sans-serif";
+          const priceTxt = fmtNum(lv.price >= 100 ? Math.round(lv.price) : lv.price);
+          const tag = `${lv.label} ${priceTxt}`;
+          const tw = ctx.measureText(tag).width;
+          const bx = L.padL + 6;
+          let by = Math.max(L.padT + 9, Math.min(L.padT + L.priceH - 9, y - 9));
+          const overlaps = usedSrLabelYs.some((py) => Math.abs(py - by) < 16);
+          if (!overlaps) {
+            usedSrLabelYs.push(by);
+            ctx.fillStyle = "rgba(11, 13, 16, 0.86)";
+            ctx.strokeStyle = strokeColor;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            if (ctx.roundRect) ctx.roundRect(bx - 3, by - 7.5, tw + 8, 15, 3);
+            else ctx.rect(bx - 3, by - 7.5, tw + 8, 15);
+            ctx.fill();
+            ctx.fillStyle = bgColor;
+            ctx.fill();
+            ctx.stroke();
+
+            ctx.fillStyle = strokeColor;
+            ctx.textAlign = "left";
+            ctx.textBaseline = "middle";
+            ctx.fillText(tag, bx + 1, by);
+          }
+          ctx.restore();
+        });
+      }
+
+      // 5) Auto Patterns: Channel (추세 채널) & Triangle (삼각수렴) — individually toggleable
+      if (activeAutoPatterns.length > 0) {
+        activeAutoPatterns.forEach((pat, patIdx) => {
           const st = PATTERN_STYLES[pat.type] || {
             color: "#fbbf24",
             fill: "rgba(251, 191, 36, 0.05)",
@@ -4613,66 +4901,70 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
         });
       }
 
-      // 6) User-Drawn Straight Lines (with hover highlight + selected handles + floating delete pill)
+      // 6) User-Drawn Straight Lines (with ON/OFF toggle + hover highlight + selected handles)
       const savedLines = getUserLines(this.assetId, this.tfKey);
-      if (this.selectedLineIdx >= savedLines.length) {
-        this.selectedLineIdx = -1;
-        this.onSelectionChange(-1);
+      if (this.selectedLineIdx >= savedLines.length || !state.indicators.userLines) {
+        if (this.selectedLineIdx >= 0) {
+          this.selectedLineIdx = -1;
+          this.onSelectionChange(-1);
+        }
       }
 
       let selectedMidScreen = null;
-      savedLines.forEach((ln, idx) => {
-        const sx1 = idxToX(ln.x1);
-        const sy1 = priceToY(ln.y1);
-        const sx2 = idxToX(ln.x2);
-        const sy2 = priceToY(ln.y2);
-        const isSel = idx === this.selectedLineIdx;
-        const isHov = idx === this.hoveredLineIdx && !isSel;
+      if (state.indicators.userLines) {
+        savedLines.forEach((ln, idx) => {
+          const sx1 = idxToX(ln.x1);
+          const sy1 = priceToY(ln.y1);
+          const sx2 = idxToX(ln.x2);
+          const sy2 = priceToY(ln.y2);
+          const isSel = idx === this.selectedLineIdx;
+          const isHov = idx === this.hoveredLineIdx && !isSel;
 
-        if (isSel) {
-          // Bright glow + white core + enlarged endpoint handles
-          ctx.save();
-          ctx.strokeStyle = "rgba(0, 245, 212, 0.42)";
-          ctx.lineWidth = 8;
-          ctx.lineCap = "round";
-          ctx.beginPath();
-          ctx.moveTo(sx1, sy1);
-          ctx.lineTo(sx2, sy2);
-          ctx.stroke();
-          ctx.restore();
-
-          drawProminentSegment(sx1, sy1, sx2, sy2, "#ffffff", 3.4, [], 0.1);
-
-          // Endpoint handles
-          ctx.save();
-          for (const [hx, hy] of [[sx1, sy1], [sx2, sy2]]) {
-            ctx.fillStyle = "#ffffff";
-            ctx.strokeStyle = "#00f5d4";
-            ctx.lineWidth = 2.6;
+          if (isSel) {
+            // Bright glow + white core + enlarged endpoint handles
+            ctx.save();
+            ctx.strokeStyle = "rgba(0, 245, 212, 0.42)";
+            ctx.lineWidth = 8;
+            ctx.lineCap = "round";
             ctx.beginPath();
-            ctx.arc(hx, hy, 6.5, 0, Math.PI * 2);
-            ctx.fill();
+            ctx.moveTo(sx1, sy1);
+            ctx.lineTo(sx2, sy2);
             ctx.stroke();
-          }
-          ctx.restore();
+            ctx.restore();
 
-          selectedMidScreen = { x: (sx1 + sx2) / 2, y: (sy1 + sy2) / 2 };
-        } else if (isHov) {
-          // Hover highlight: thicker & brighter
-          ctx.save();
-          ctx.strokeStyle = "rgba(0, 245, 212, 0.28)";
-          ctx.lineWidth = 7;
-          ctx.lineCap = "round";
-          ctx.beginPath();
-          ctx.moveTo(sx1, sy1);
-          ctx.lineTo(sx2, sy2);
-          ctx.stroke();
-          ctx.restore();
-          drawProminentSegment(sx1, sy1, sx2, sy2, "#80ffea", 3.5, [], 5.0);
-        } else {
-          drawProminentSegment(sx1, sy1, sx2, sy2, "#00f5d4", 2.5, [], 4.2);
-        }
-      });
+            drawProminentSegment(sx1, sy1, sx2, sy2, "#ffffff", 3.4, [], 0.1);
+
+            // Endpoint handles
+            ctx.save();
+            for (const [hx, hy] of [[sx1, sy1], [sx2, sy2]]) {
+              ctx.fillStyle = "#ffffff";
+              ctx.strokeStyle = "#00f5d4";
+              ctx.lineWidth = 2.6;
+              ctx.beginPath();
+              ctx.arc(hx, hy, 6.5, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            }
+            ctx.restore();
+
+            selectedMidScreen = { x: (sx1 + sx2) / 2, y: (sy1 + sy2) / 2 };
+          } else if (isHov) {
+            // Hover highlight: thicker & brighter
+            ctx.save();
+            ctx.strokeStyle = "rgba(0, 245, 212, 0.28)";
+            ctx.lineWidth = 7;
+            ctx.lineCap = "round";
+            ctx.beginPath();
+            ctx.moveTo(sx1, sy1);
+            ctx.lineTo(sx2, sy2);
+            ctx.stroke();
+            ctx.restore();
+            drawProminentSegment(sx1, sy1, sx2, sy2, "#80ffea", 3.5, [], 5.0);
+          } else {
+            drawProminentSegment(sx1, sy1, sx2, sy2, "#00f5d4", 2.5, [], 4.2);
+          }
+        });
+      }
 
       // Position or hide floating [✕ 선택 선 삭제] button near the selected line
       if (this.floatDelBtn) {
@@ -5242,7 +5534,6 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
     const tfs = ["daily", "weekly", "monthly"];
     const ns = asset.newsSummary || { bullish: [], bearish: [] };
     const isDrawOn = state.drawMode[tabKey];
-    const activePeriod = state.activePeriod[tabKey] || "1y";
     const initialSeries = getAssetSeries(asset, activeTf);
     const savedNote = assetNotesStore[asset.code] || "";
 
@@ -5274,32 +5565,25 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
         </div>
       </div>
 
-      <!-- 단일 대형 인터랙티브 차트 ([일봉][주봉][월봉] + 기간 선택 + 줌/이동 + 직선 그리기) -->
+      <!-- 단일 대형 인터랙티브 차트 ([일봉][주봉][월봉] · 기본 10년 전체 표시 · 줌/이동 · 직선 그리기) -->
       <div class="panel-box">
         <div class="chart-toolbar-top">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <div class="tf-switcher" id="tfSwitcher-${tabKey}">
-              ${tfs
-                .map((tf) => {
-                  const sLen = getAssetSeries(asset, tf).candles.length;
-                  return `<button type="button" class="tf-btn ${activeTf === tf ? "active" : ""}" data-tf="${tf}">
-                    ${TF_LABELS[tf]} <span class="tf-cnt">${sLen}</span>
-                  </button>`;
-                })
-                .join("")}
-            </div>
-            <div class="period-switcher" id="periodSwitcher-${tabKey}">
-              ${PERIOD_OPTIONS.map(
-                (p) => `<button type="button" class="period-btn ${activePeriod === p.key ? "active" : ""}" data-period="${p.key}">${p.label}</button>`
-              ).join("")}
-            </div>
+          <div class="tf-switcher" id="tfSwitcher-${tabKey}">
+            ${tfs
+              .map((tf) => {
+                const sLen = getAssetSeries(asset, tf).candles.length;
+                return `<button type="button" class="tf-btn ${activeTf === tf ? "active" : ""}" data-tf="${tf}">
+                  ${TF_LABELS[tf]} <span class="tf-cnt">${sLen}</span>
+                </button>`;
+              })
+              .join("")}
           </div>
 
           <div class="chart-tools-bar">
             <div class="tool-group">
               <button type="button" class="tool-btn" id="btnZoomIn-${tabKey}" title="확대">+</button>
               <button type="button" class="tool-btn" id="btnZoomOut-${tabKey}" title="축소">-</button>
-              <button type="button" class="tool-btn" id="btnZoomReset-${tabKey}" title="줌 초기화">리셋</button>
+              <button type="button" class="tool-btn" id="btnZoomReset-${tabKey}" title="전체 기간(10년) 보기">전체보기</button>
               <span class="zoom-badge" id="zoomBadge-${tabKey}"></span>
             </div>
             <div class="tool-group">
@@ -5311,44 +5595,6 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
           </div>
         </div>
 
-        <div class="indicator-toggles">
-          <label class="ind-check">
-            <input type="checkbox" data-ind="ema" ${state.indicators.ema ? "checked" : ""} />
-            지수이평선 (EMA 8종)
-          </label>
-          <label class="ind-check">
-            <input type="checkbox" data-ind="ichimoku" ${state.indicators.ichimoku ? "checked" : ""} />
-            <span class="dot-swatch" style="background:var(--sky);"></span> 일목균형표(하늘색)
-          </label>
-          <label class="ind-check">
-            <input type="checkbox" data-ind="trendline" ${state.indicators.trendline ? "checked" : ""} />
-            <span class="dot-swatch" style="background:var(--accent);"></span> 큰 파동 추세선
-          </label>
-          <label class="ind-check">
-            <input type="checkbox" data-ind="bb" ${state.indicators.bb ? "checked" : ""} />
-            <span class="dot-swatch" style="background:var(--lavender);"></span> 볼린저밴드(20,2) 상·하한선
-          </label>
-        </div>
-
-        <div class="chart-legend-bar">
-          <div class="ema-chips" id="emaChips-${tabKey}">
-            <span style="font-size:11px;color:var(--text-muted);font-weight:700;margin-right:2px;">EMA:</span>
-            ${EMA_CONFIGS.map((cfg) => {
-              const off = !state.indicators.ema || !state.indicators.emaEnabled[cfg.period] ? "off" : "";
-              return `<button type="button" class="ema-chip ${off}" data-emaperiod="${cfg.period}" title="EMA ${cfg.period} 켜기/끄기">
-                <span class="dot-swatch" style="background:${cfg.color};"></span>${cfg.period}
-              </button>`;
-            }).join("")}
-          </div>
-          <div class="pattern-legend">
-            <span class="pat-item"><span class="pat-line" style="background:#fbbf24;"></span>평행 채널</span>
-            <span class="pat-item"><span class="pat-line" style="background:#a3e635;"></span>수평 평행선</span>
-            <span class="pat-item"><span class="pat-line" style="background:#ff3b8d;"></span>삼각 수렴</span>
-            <span class="pat-item"><span class="pat-line" style="background:#00f5d4;"></span>직접 그린 선</span>
-            <span class="pat-item"><span class="pat-line" style="background:#a78bfa;"></span>BB 상·하한</span>
-          </div>
-        </div>
-
         <div class="canvas-wrap" id="wrap-${tabKey}">
           <canvas id="canvas-${tabKey}"></canvas>
           <button type="button" class="float-del-line-btn" id="floatDelLine-${tabKey}">✕ 선택 선 삭제</button>
@@ -5356,6 +5602,45 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
             ${isDrawOn ? "✎ 직선 그리기 활성: 차트 위 두 지점을 클릭/터치 또는 드래그 (ESC 취소)" : "휠·핀치: 확대/축소 · 드래그: 이동 · 직접 그린 선 클릭: 선택/삭제"}
           </div>
           <div class="chart-tooltip" id="tt-${tabKey}"></div>
+        </div>
+
+        <!-- 차트 하단 보조지표 · 패턴 ON/OFF 통합 토글 바 (localStorage 자동 유지) -->
+        <div class="chart-bottom-controls" id="chartBottomCtrls-${tabKey}">
+          <div class="ctrl-row">
+            <span class="ctrl-row-label">이동평균선</span>
+            <button type="button" class="toggle-chip ${state.indicators.ema ? "active" : "off"}" data-ind="ema" title="이동평균선 전체 ON/OFF">
+              이평선 전체
+            </button>
+            <div class="ema-chips" id="emaChips-${tabKey}">
+              ${EMA_CONFIGS.map((cfg) => {
+                const off = !state.indicators.ema || !state.indicators.emaEnabled[cfg.period] ? "off" : "";
+                return `<button type="button" class="ema-chip ${off}" data-emaperiod="${cfg.period}" title="EMA ${cfg.period} 켜기/끄기">
+                  <span class="dot-swatch" style="background:${cfg.color};"></span>${cfg.period}
+                </button>`;
+              }).join("")}
+            </div>
+          </div>
+          <div class="ctrl-row">
+            <span class="ctrl-row-label">추세·패턴·지표</span>
+            <button type="button" class="toggle-chip ${state.indicators.channel ? "active" : "off"}" data-ind="channel" title="상단·하단 평행 추세 채널 ON/OFF">
+              <span class="pat-line" style="background:#fbbf24;"></span>채널 (추세 채널)
+            </button>
+            <button type="button" class="toggle-chip ${state.indicators.triangle ? "active" : "off"}" data-ind="triangle" title="고점 하락·저점 상승 삼각수렴 ON/OFF">
+              <span class="pat-line" style="background:#ff3b8d;"></span>삼각수렴
+            </button>
+            <button type="button" class="toggle-chip ${state.indicators.userLines ? "active" : "off"}" data-ind="userLines" title="직접 그린 추세선 ON/OFF">
+              <span class="pat-line" style="background:#00f5d4;"></span>직접 그린 추세선
+            </button>
+            <button type="button" class="toggle-chip ${state.indicators.supportResistance ? "active" : "off"}" data-ind="supportResistance" title="전고점·핵심 매물대·지지/저항선 ON/OFF">
+              <span class="pat-line" style="background:#fb923c;"></span>지지/저항선 (전고점·매물대)
+            </button>
+            <button type="button" class="toggle-chip ${state.indicators.ichimoku ? "active" : "off"}" data-ind="ichimoku" title="일목균형표(하늘색) ON/OFF">
+              <span class="dot-swatch" style="background:var(--sky);"></span>일목균형표
+            </button>
+            <button type="button" class="toggle-chip ${state.indicators.bb ? "active" : "off"}" data-ind="bb" title="볼린저밴드(20,2) 상·하한선 ON/OFF">
+              <span class="pat-line" style="background:#a78bfa;"></span>볼린저밴드
+            </button>
+          </div>
         </div>
       </div>
 
@@ -5473,7 +5758,7 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
       noteInput.addEventListener("input", () => saveAssetNote(asset.code, noteInput.value));
     }
 
-    // Initialize Interactive Single Large Chart (10-year compact arrays + instant JS indicators)
+    // Initialize Interactive Single Large Chart (10-year full fitContent + instant JS indicators & patterns)
     const zoomBadge = document.getElementById(`zoomBadge-${tabKey}`);
     const drawCntEl = document.getElementById(`drawCnt-${tabKey}`);
     const btnDrawDelSel = document.getElementById(`btnDrawDelSel-${tabKey}`);
@@ -5482,13 +5767,14 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
       tabKey,
       assetId: asset.id,
       tfKey: activeTf,
-      initialPeriod: activePeriod,
       wrapEl: document.getElementById(`wrap-${tabKey}`),
       canvasEl: document.getElementById(`canvas-${tabKey}`),
       tooltipEl: document.getElementById(`tt-${tabKey}`),
       floatDelBtn,
       candles: initialSeries.candles,
       indicators: initialSeries.ind,
+      autoPatterns: initialSeries.autoPatterns,
+      srLevels: initialSeries.srLevels,
       trendlines: (asset.trendlines && asset.trendlines[activeTf]) || [],
       onViewportChange: (info) => {
         if (zoomBadge) zoomBadge.textContent = `${info.visible}/${info.total}봉`;
@@ -5508,13 +5794,7 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
       ctrl.deleteSelectedLine();
     });
 
-    const syncPeriodBtns = (pKey) => {
-      detailEl.querySelectorAll(`#periodSwitcher-${tabKey} .period-btn`).forEach((b) => {
-        b.classList.toggle("active", b.dataset.period === pKey);
-      });
-    };
-
-    // Timeframe switcher [일봉][주봉][월봉]
+    // Timeframe switcher [일봉][주봉][월봉] -> 기본 10년 전체 표시(fitContent)
     detailEl.querySelectorAll(`#tfSwitcher-${tabKey} .tf-btn`).forEach((btn) => {
       btn.addEventListener("click", () => {
         const tf = btn.dataset.tf;
@@ -5529,30 +5809,30 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
           nextSeries.candles,
           (asset.trendlines && asset.trendlines[tf]) || [],
           nextSeries.ind,
-          state.activePeriod[tabKey] || "1y"
+          nextSeries.autoPatterns,
+          nextSeries.srLevels
         );
       });
     });
 
-    // Period switcher [3개월][6개월][1년][3년][5년][10년(전체)]
-    detailEl.querySelectorAll(`#periodSwitcher-${tabKey} .period-btn`).forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const pKey = btn.dataset.period;
-        state.activePeriod[tabKey] = pKey;
-        syncPeriodBtns(pKey);
-        ctrl.applyPeriod(pKey);
-        saveUiPrefs();
-      });
-    });
-
-    // Zoom & Reset buttons
+    // Zoom & Reset (전체보기 = fitContent)
     document.getElementById(`btnZoomIn-${tabKey}`).addEventListener("click", () => ctrl.zoomBy(0.75, 0.5));
     document.getElementById(`btnZoomOut-${tabKey}`).addEventListener("click", () => ctrl.zoomBy(1.33, 0.5));
-    document.getElementById(`btnZoomReset-${tabKey}`).addEventListener("click", () => {
-      ctrl.resetZoom();
-      syncPeriodBtns("1y");
-      saveUiPrefs();
-    });
+    document.getElementById(`btnZoomReset-${tabKey}`).addEventListener("click", () => ctrl.resetZoom());
+
+    // Bottom Indicator & Pattern Toggle Helpers (persisted in localStorage)
+    const syncBottomToggleVisuals = () => {
+      detailEl.querySelectorAll(`#chartBottomCtrls-${tabKey} .toggle-chip[data-ind]`).forEach((btn) => {
+        const key = btn.dataset.ind;
+        const on = Boolean(state.indicators[key]);
+        btn.classList.toggle("active", on);
+        btn.classList.toggle("off", !on);
+      });
+      detailEl.querySelectorAll(`#emaChips-${tabKey} .ema-chip`).forEach((chip) => {
+        const p = Number(chip.dataset.emaperiod);
+        chip.classList.toggle("off", !state.indicators.ema || !state.indicators.emaEnabled[p]);
+      });
+    };
 
     // Straight-line Draw tools
     const btnDrawToggle = document.getElementById(`btnDrawToggle-${tabKey}`);
@@ -5560,8 +5840,16 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
     btnDrawToggle.addEventListener("click", () => {
       state.drawMode[tabKey] = !state.drawMode[tabKey];
       const on = state.drawMode[tabKey];
-      if (!on) ctrl.cancelDraftLine();
-      else ctrl.clearSelection();
+      if (!on) {
+        ctrl.cancelDraftLine();
+      } else {
+        ctrl.clearSelection();
+        if (!state.indicators.userLines) {
+          state.indicators.userLines = true;
+          syncBottomToggleVisuals();
+          saveUiPrefs();
+        }
+      }
       btnDrawToggle.classList.toggle("draw-active", on);
       chartHint.classList.toggle("draw-mode", on);
       chartHint.textContent = on
@@ -5599,18 +5887,15 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
       showToast("이 차트에서 직접 그린 선을 모두 지웠습니다.");
     });
 
-    // Indicator master checkboxes
-    const syncEmaChipVisuals = () => {
-      detailEl.querySelectorAll(`#emaChips-${tabKey} .ema-chip`).forEach((chip) => {
-        const p = Number(chip.dataset.emaperiod);
-        chip.classList.toggle("off", !state.indicators.ema || !state.indicators.emaEnabled[p]);
-      });
-    };
-
-    detailEl.querySelectorAll(".ind-check input").forEach((chk) => {
-      chk.addEventListener("change", () => {
-        state.indicators[chk.dataset.ind] = chk.checked;
-        syncEmaChipVisuals();
+    // Bottom Indicator & Pattern Toggle Button Listeners
+    detailEl.querySelectorAll(`#chartBottomCtrls-${tabKey} .toggle-chip[data-ind]`).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.ind;
+        state.indicators[key] = !state.indicators[key];
+        if (key === "userLines" && !state.indicators.userLines) {
+          ctrl.clearSelection();
+        }
+        syncBottomToggleVisuals();
         redrawChart("krx");
         redrawChart("upbit");
         saveUiPrefs();
@@ -5622,11 +5907,9 @@ const AGENT_DATA = {"meta":{"krxUpdatedAt":"2026-11-30 18:50","krxScheduleNote":
         const p = Number(chip.dataset.emaperiod);
         if (!state.indicators.ema) {
           state.indicators.ema = true;
-          const masterChk = detailEl.querySelector('.ind-check input[data-ind="ema"]');
-          if (masterChk) masterChk.checked = true;
         }
         state.indicators.emaEnabled[p] = !state.indicators.emaEnabled[p];
-        syncEmaChipVisuals();
+        syncBottomToggleVisuals();
         redrawChart("krx");
         redrawChart("upbit");
         saveUiPrefs();
