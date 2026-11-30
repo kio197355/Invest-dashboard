@@ -1,0 +1,92 @@
+name: Update Investment Agent Dashboard
+
+on:
+  schedule:
+    # 매일 한국시간(KST) 08:00 (UTC 23:00) - 오전 8시 밤사이 핵심 뉴스 요약 및 시장 지표 갱신
+    - cron: '0 23 * * *'
+    # 매일 한국시간(KST) 09:05 (UTC 00:05) - 업비트 원화 마켓 스캔 갱신
+    - cron: '5 0 * * *'
+    # 평일(월~금) 한국시간(KST) 20:05 (UTC 11:05) - 국내 주식 코스피·코스닥 전 종목 3단계 스캔 갱신
+    - cron: '5 11 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '실행 모드 선택'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - krx-only
+          - upbit-only
+          - news-only
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-investment-dashboard
+  cancel-in-progress: false
+
+jobs:
+  update-dashboard:
+    runs-on: ubuntu-latest
+    env:
+      TZ: Asia/Seoul
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run update_data.py
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            if [ "${{ github.event.schedule }}" = "0 23 * * *" ]; then
+              echo ">>> [08:00 KST] 오전 8시 밤사이 핵심 뉴스 요약 갱신"
+              python update_data.py --news-only --morning-news
+            elif [ "${{ github.event.schedule }}" = "5 0 * * *" ]; then
+              echo ">>> [09:05 KST] 업비트 원화 마켓 스캔 갱신"
+              python update_data.py --upbit-only
+            elif [ "${{ github.event.schedule }}" = "5 11 * * 1-5" ]; then
+              echo ">>> [20:05 KST] 국내 주식 전 종목 3단계 스캔 갱신"
+              python update_data.py --krx-only
+            else
+              python update_data.py --morning-news
+            fi
+          else
+            MODE="${{ inputs.mode || 'all' }}"
+            echo ">>> [수동 실행] mode=$MODE"
+            if [ "$MODE" = "krx-only" ]; then
+              python update_data.py --krx-only
+            elif [ "$MODE" = "upbit-only" ]; then
+              python update_data.py --upbit-only
+            elif [ "$MODE" = "news-only" ]; then
+              python update_data.py --news-only --morning-news
+            else
+              python update_data.py --morning-news
+            fi
+          fi
+
+      - name: Commit and push updated dashboard
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html state.json
+          if git diff --staged --quiet; then
+            echo "변경된 파일이 없어 커밋을 건너뜁니다."
+            exit 0
+          fi
+          NOW_KST=$(date "+%Y-%m-%d %H:%M KST")
+          git commit -m "chore: update dashboard data ($NOW_KST)"
+          git push
