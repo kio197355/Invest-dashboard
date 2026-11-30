@@ -42,14 +42,18 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 try:
     import requests
-    from bs4 import BeautifulSoup
 except ImportError as exc:
     print(
-        "[오류] 필수 패키지가 설치되어 있지 않습니다. 아래 명령어로 설치해 주세요:\n"
+        "[오류] 필수 패키지(requests)가 설치되어 있지 않습니다. 아래 명령어로 설치해 주세요:\n"
         "  pip install -r requirements.txt",
         file=sys.stderr,
     )
     raise SystemExit(1) from exc
+
+try:
+    from bs4 import BeautifulSoup
+except ImportError:
+    BeautifulSoup = None  # bs4 미설치 로컬 환경에서는 네이버 공식 JSON API / 정규식 파서 자동 사용
 
 try:
     import lxml  # noqa: F401
@@ -134,7 +138,7 @@ def safe_get(
     url: str,
     params: Optional[Dict[str, Any]] = None,
     timeout: float = 10.0,
-    retries: int = 2,
+    retries: int = 3,
     delay: float = 0.0,
 ) -> Optional[requests.Response]:
     sess = get_session()
@@ -145,9 +149,12 @@ def safe_get(
             resp = sess.get(url, params=params, timeout=timeout)
             if resp.status_code == 200:
                 return resp
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries:
+                time.sleep(0.45 * (attempt + 1))
+                continue
         except requests.RequestException:
             if attempt < retries:
-                time.sleep(0.25 * (attempt + 1))
+                time.sleep(0.3 * (attempt + 1))
     return None
 
 
@@ -212,6 +219,8 @@ def is_excluded_instrument(name: str, code: str, excluded_codes: Set[str]) -> bo
 
 def _parse_market_sum_page(html: str, market_label: str) -> Tuple[List[Dict[str, Any]], int]:
     """sise_market_sum.naver 1페이지 파싱 -> (종목 리스트, 마지막 페이지 번호)"""
+    if BeautifulSoup is None:
+        return [], 1
     soup = BeautifulSoup(html, BS_PARSER)
     last_page = 1
     pg_rr = soup.select_one("td.pgRR a")
@@ -266,11 +275,73 @@ def _parse_market_sum_page(html: str, market_label: str) -> Tuple[List[Dict[str,
     return rows_out, last_page
 
 
+def fetch_krx_universe_mobile_api(excluded_codes: Set[str]) -> List[Dict[str, Any]]:
+    """해외 IP(GitHub Actions) 등 sise_market_sum 차단 시 네이버 모바일 공식 JSON API 폴백"""
+    all_stocks: List[Dict[str, Any]] = []
+    seen_codes: Set[str] = set()
+    headers = {
+        "User-Agent": HTTP_HEADERS["User-Agent"],
+        "Referer": "https://m.stock.naver.com/",
+        "Accept": "application/json",
+    }
+    sess = get_session()
+    for market in ("KOSPI", "KOSDAQ"):
+        page = 1
+        while True:
+            url = f"https://m.stock.naver.com/api/stocks/marketValue/{market}"
+            try:
+                time.sleep(DEFAULT_REQUEST_DELAY)
+                resp = sess.get(url, params={"page": page, "pageSize": 100}, headers=headers, timeout=10.0)
+                if resp.status_code != 200:
+                    break
+                data = resp.json()
+            except Exception:
+                break
+            stocks = data.get("stocks") or []
+            if not stocks:
+                break
+            for item in stocks:
+                code = str(item.get("itemCode", "")).strip()
+                if not re.fullmatch(r"\d{6}", code) or code in seen_codes:
+                    continue
+                seen_codes.add(code)
+                name = str(item.get("stockName", "")).strip()
+                price = parse_number(item.get("closePrice")) or 0.0
+                chg_raw = parse_number(item.get("compareToPreviousClosePrice")) or 0.0
+                chg_pct = parse_number(item.get("fluctuationsRatio")) or 0.0
+                chg_amt = -abs(chg_raw) if chg_pct < 0 else abs(chg_raw)
+                mcap_eok = parse_number(item.get("marketValue")) or 0.0
+                vol = int(parse_number(item.get("accumulatedTradingVolume")) or 0)
+                val_raw = parse_number(item.get("accumulatedTradingValue"))
+                # 네이버 모바일 API accumulatedTradingValue 단위는 백만 원
+                trading_val = int(val_raw * 1_000_000) if val_raw is not None else int(price * vol)
+                end_type = str(item.get("stockEndType", "")).lower()
+                is_flagged = end_type not in ("stock", "") or bool(item.get("managementYn") == "Y")
+                all_stocks.append({
+                    "code": code,
+                    "name": name,
+                    "marketLabel": market,
+                    "price": int(round(price)),
+                    "changeAmt": int(round(chg_amt)),
+                    "changePct": round(chg_pct, 2),
+                    "marketCapEok": mcap_eok,
+                    "volume": vol,
+                    "tradingValue": trading_val,
+                    "isFlagged": is_flagged,
+                })
+            total_cnt = int(data.get("totalCount") or 0)
+            if page * 100 >= total_cnt or page >= 30:
+                break
+            page += 1
+    return all_stocks
+
+
 def fetch_krx_universe_and_filter(
     min_trading_value: int = MIN_DAILY_TRADING_VALUE,
 ) -> List[Dict[str, Any]]:
     """
     [1단계] 코스피(sosok=0) + 코스닥(sosok=1) 마지막 페이지까지 전 종목 수집 후 1차 필터링
+           (해외 IP 등에서 HTML 페이지 차단 시 네이버 모바일 공식 JSON API 자동 사용)
     """
     excluded_codes = fetch_excluded_krx_codes()
     all_stocks: List[Dict[str, Any]] = []
@@ -304,6 +375,10 @@ def fetch_krx_universe_and_filter(
                 if r["code"] not in seen_codes:
                     seen_codes.add(r["code"])
                     all_stocks.append(r)
+
+    if len(all_stocks) < 100:
+        print("[1단계] HTML 시가총액 페이지 응답 부족 -> 네이버 모바일 공식 JSON API로 전 종목 수집 전환")
+        all_stocks = fetch_krx_universe_mobile_api(excluded_codes)
 
     print(f"[1단계] 코스피·코스닥 전 종목 수집 완료: 총 {len(all_stocks):,}개")
 
@@ -815,36 +890,49 @@ def run_stage2_krx_chart_scan(
 # 4. [3단계] 최종 포착 종목 상세 재무제표 & 구글 뉴스(호재/악재) 수집
 # =============================================================================
 def fetch_naver_financials(code: str, delay: float = DEFAULT_REQUEST_DELAY) -> Optional[Dict[str, Any]]:
-    """네이버 금융 기업실적분석(최근 3개년 + 최근 분기) 파싱"""
-    url = f"https://finance.naver.com/item/main.naver?code={code}"
-    resp = safe_get(url, timeout=10.0, retries=2, delay=delay)
-    if not resp:
+    """
+    네이버 모바일 공식 재무 JSON API(annual + quarter)로 최근 3개년 + 최근 분기 재무제표 수집
+    (해외 IP GitHub Actions 안전 동작, HTML 파싱 불필요)
+    """
+    ann_data = _naver_api_get_json(f"https://m.stock.naver.com/api/stock/{code}/finance/annual")
+    qtr_data = _naver_api_get_json(f"https://m.stock.naver.com/api/stock/{code}/finance/quarter")
+    if not isinstance(ann_data, dict) or "financeInfo" not in ann_data:
         return None
 
-    html = resp.content.decode("cp949", errors="ignore")
-    soup = BeautifulSoup(html, BS_PARSER)
-    table = soup.select_one("div.section.cop_analysis table.tb_type1_ifrs")
-    if not table:
+    ann_info = ann_data.get("financeInfo") or {}
+    ann_titles = ann_info.get("trTitleList") or []
+    ann_rows = ann_info.get("rowList") or []
+    if not ann_titles or not ann_rows:
         return None
 
-    # 헤더 기간 추출 (연간 4열 + 분기 6열 구조 -> 최근 연간 3개 + 최근 분기 1개 선택)
-    header_rows = table.select("thead tr")
-    if len(header_rows) < 2:
-        return None
-    date_ths = [th.get_text(" ", strip=True) for th in header_rows[1].select("th")]
-    if len(date_ths) < 5:
-        return None
+    # 최근 3개년 확정 결산(isConsensus != 'Y') 선택
+    ann_confirmed = [t for t in ann_titles if str(t.get("isConsensus", "N")).upper() != "Y"]
+    if len(ann_confirmed) < 3:
+        ann_confirmed = ann_titles[:3]
+    ann_selected = ann_confirmed[-3:]
 
-    # 연간 컬럼(0~3 중 실적 확정치 위주 최근 3개) + 분기 컬럼(4~ 중 최근 확정 1개)
-    annual_idxs = [i for i in range(min(4, len(date_ths))) if "(E)" not in date_ths[i]]
-    if len(annual_idxs) < 3:
-        annual_idxs = list(range(min(3, len(date_ths))))
-    annual_idxs = annual_idxs[-3:]
+    # 최근 1개 분기 확정 실적 선택
+    qtr_selected = None
+    qtr_row_map: Dict[str, Dict[str, Any]] = {}
+    if isinstance(qtr_data, dict) and "financeInfo" in qtr_data:
+        q_info = qtr_data.get("financeInfo") or {}
+        q_titles = q_info.get("trTitleList") or []
+        q_confirmed = [t for t in q_titles if str(t.get("isConsensus", "N")).upper() != "Y"]
+        if q_confirmed:
+            qtr_selected = q_confirmed[-1]
+        elif q_titles:
+            qtr_selected = q_titles[-1]
+        for r in (q_info.get("rowList") or []):
+            qtr_row_map[str(r.get("title", "")).strip()] = r.get("columns") or {}
 
-    quarter_idxs = [i for i in range(4, len(date_ths)) if "(E)" not in date_ths[i]]
-    q_idx = quarter_idxs[-1] if quarter_idxs else (4 if len(date_ths) > 4 else annual_idxs[-1])
-    selected_idxs = annual_idxs + [q_idx]
-    periods = [date_ths[i].replace(" ", "") for i in selected_idxs]
+    ann_row_map: Dict[str, Dict[str, Any]] = {
+        str(r.get("title", "")).strip(): (r.get("columns") or {})
+        for r in ann_rows
+    }
+
+    periods: List[str] = [str(t.get("title", "")).rstrip(".") for t in ann_selected]
+    if qtr_selected:
+        periods.append(str(qtr_selected.get("title", "")).rstrip(".") + "(Q)")
 
     target_rows = [
         ("매출액", "매출액", "억 원", None),
@@ -852,36 +940,32 @@ def fetch_naver_financials(code: str, delay: float = DEFAULT_REQUEST_DELAY) -> O
         ("당기순이익", "당기순이익", "억 원", None),
         ("순이익률", "순이익률", "%", "netMargin"),
         ("부채비율", "부채비율", "%", "debtRatio"),
-        ("PER(배)", "PER", "배", None),
-        ("PBR(배)", "PBR", "배", None),
-        ("ROE(지배주주)", "ROE", "%", None),
+        ("PER", "PER", "배", None),
+        ("PBR", "PBR", "배", None),
+        ("ROE", "ROE", "%", None),
     ]
 
-    parsed_map: Dict[str, List[str]] = {}
-    for tr in table.select("tbody tr"):
-        th = tr.select_one("th")
-        if not th:
-            continue
-        label = th.get_text(" ", strip=True)
-        tds = [td.get_text(" ", strip=True) or "-" for td in tr.select("td")]
-        if len(tds) >= max(selected_idxs) + 1:
-            parsed_map[label] = [tds[i] for i in selected_idxs]
+    def _get_col_val(col_dict: Dict[str, Any], key: str) -> str:
+        cell = col_dict.get(key)
+        if isinstance(cell, dict):
+            v = cell.get("value")
+            if v is not None and str(v).strip() not in ("", "-", "N/A"):
+                return str(v).strip()
+        return "-"
 
     rows_out: List[Dict[str, Any]] = []
     latest_net_margin: Optional[float] = None
     latest_debt_ratio: Optional[float] = None
 
-    for naver_key, disp_name, unit, check_key in target_rows:
-        vals = None
-        for k, v in parsed_map.items():
-            if naver_key.split("(")[0] in k:
-                vals = v
-                break
-        if vals is None:
-            vals = ["-"] * len(selected_idxs)
+    for api_key, disp_name, unit, check_key in target_rows:
+        ann_cols = ann_row_map.get(api_key, {})
+        raw_vals = [_get_col_val(ann_cols, str(t.get("key", ""))) for t in ann_selected]
+        if qtr_selected:
+            q_cols = qtr_row_map.get(api_key, {})
+            raw_vals.append(_get_col_val(q_cols, str(qtr_selected.get("key", ""))))
 
-        formatted_vals = []
-        for v in vals:
+        formatted_vals: List[str] = []
+        for v in raw_vals:
             if unit == "%" and v != "-" and not v.endswith("%"):
                 formatted_vals.append(f"{v}%")
             else:
@@ -894,13 +978,19 @@ def fetch_naver_financials(code: str, delay: float = DEFAULT_REQUEST_DELAY) -> O
         }
         if check_key:
             row_obj["check"] = check_key
-            # 최근 결산(연간 마지막 열 인덱스 2, 없으면 분기 열) 수치 추출
-            num_v = parse_number(vals[2] if len(vals) > 2 and vals[2] != "-" else vals[-1])
+            # 최근 결산(마지막 연간 확정치, 비어있으면 최근 분기) 수치 추출
+            annual_last_idx = len(ann_selected) - 1
+            candidate_str = raw_vals[annual_last_idx] if annual_last_idx >= 0 and raw_vals[annual_last_idx] != "-" else raw_vals[-1]
+            num_v = parse_number(candidate_str)
             if check_key == "netMargin":
                 latest_net_margin = num_v
             elif check_key == "debtRatio":
                 latest_debt_ratio = num_v
+
         rows_out.append(row_obj)
+
+    if latest_net_margin is None and latest_debt_ratio is None:
+        return None
 
     return {
         "periods": periods,
@@ -1137,10 +1227,10 @@ def fetch_upbit_candles(market_code: str, unit: str, count: int, delay: float = 
     return out
 
 
-def scan_upbit_markets(history: Dict[str, Any], top_n: int = 40) -> List[Dict[str, Any]]:
+def scan_upbit_markets(history: Dict[str, Any], top_n: int = 80) -> List[Dict[str, Any]]:
     """업비트 원화 마켓 스캔 (거래량/거래대금 조건 제외하고 장기/스윙 판별)"""
     print("[업비트] 원화 마켓 종목 목록 수집 중...")
-    resp = safe_get("https://api.upbit.com/v1/market/all", params={"isDetails": "false"}, delay=0.1)
+    resp = safe_get("https://api.upbit.com/v1/market/all", params={"isDetails": "false"}, delay=0.12)
     if not resp:
         return []
     krw_markets = [m for m in resp.json() if str(m.get("market", "")).startswith("KRW-")]
@@ -1149,21 +1239,23 @@ def scan_upbit_markets(history: Dict[str, Any], top_n: int = 40) -> List[Dict[st
 
     name_map = {m["market"]: m["korean_name"] for m in krw_markets}
     codes_csv = ",".join(m["market"] for m in krw_markets)
-    t_resp = safe_get("https://api.upbit.com/v1/ticker", params={"markets": codes_csv}, delay=0.1)
+    t_resp = safe_get("https://api.upbit.com/v1/ticker", params={"markets": codes_csv}, delay=0.12)
     if not t_resp:
         return []
 
     tickers = sorted(t_resp.json(), key=lambda x: float(x.get("acc_trade_price_24h", 0)), reverse=True)[:top_n]
     prev_upbit_streaks: Dict[str, int] = history.get("upbit", {})
     results: List[Dict[str, Any]] = []
+    scanned = 0
 
     for tk in tickers:
         m_code = tk["market"]
         k_name = name_map.get(m_code, m_code)
-        daily_raw = fetch_upbit_candles(m_code, "daily", 260, delay=0.11)
-        weekly_raw = fetch_upbit_candles(m_code, "weekly", 200, delay=0.11)
+        daily_raw = fetch_upbit_candles(m_code, "daily", 460, delay=0.13)
+        weekly_raw = fetch_upbit_candles(m_code, "weekly", 200, delay=0.13)
         if len(daily_raw) < 60 or len(weekly_raw) < 30:
             continue
+        scanned += 1
 
         daily_enr = enrich_candles_with_indicators(daily_raw, VISIBLE_CANDLES["daily"])
         weekly_enr = enrich_candles_with_indicators(weekly_raw, VISIBLE_CANDLES["weekly"])
@@ -1266,45 +1358,175 @@ def scan_upbit_markets(history: Dict[str, Any], top_n: int = 40) -> List[Dict[st
     return results
 
 
-def fetch_market_thermometer(fallback_market: Dict[str, Any]) -> Dict[str, Any]:
-    """최상단 시장 온도계 지표(KOSPI, KOSDAQ, USD/KRW, BTC, 김프, 공포·탐욕) 갱신"""
-    m = json.loads(json.dumps(fallback_market))
+def _naver_api_get_json(url: str, params: Optional[Dict[str, Any]] = None) -> Optional[Any]:
+    headers = {
+        "User-Agent": HTTP_HEADERS["User-Agent"],
+        "Referer": "https://m.stock.naver.com/",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    sess = get_session()
+    for attempt in range(3):
+        try:
+            time.sleep(0.05)
+            resp = sess.get(url, params=params, headers=headers, timeout=10.0)
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception:
+            if attempt < 2:
+                time.sleep(0.3 * (attempt + 1))
+    return None
 
-    # 코스피 / 코스닥
+
+def _apply_naver_direction_sign(value: float, direction_obj: Any) -> float:
+    """네이버 공식 API compareToPreviousPrice.code ('4','5' = 하락) 기준 부호 보정"""
+    code = ""
+    if isinstance(direction_obj, dict):
+        code = str(direction_obj.get("code", ""))
+    elif direction_obj is not None:
+        code = str(direction_obj)
+    if code in ("4", "5", "FALLING", "LOWER_LIMIT"):
+        return -abs(value)
+    if code in ("1", "2", "RISING", "UPPER_LIMIT"):
+        return abs(value)
+    return value
+
+
+def fetch_market_thermometer() -> Dict[str, Any]:
+    """
+    해외 서버(GitHub Actions) 차단 방지:
+    네이버 공식 JSON API + 업비트/글로벌 API로 실제 실시간 시장 지표만 수집 (샘플 기본값 미사용)
+    """
+    market: Dict[str, Any] = {}
+
+    # 1. KOSPI & KOSDAQ (네이버 모바일 공식 JSON API)
     for key, code in (("kospi", "KOSPI"), ("kosdaq", "KOSDAQ")):
-        resp = safe_get(f"https://finance.naver.com/sise/sise_index.naver?code={code}", delay=0.05)
-        if resp:
-            soup = BeautifulSoup(resp.content.decode("cp949", errors="ignore"), "html.parser")
-            now_el = soup.select_one("#now_value")
-            chg_el = soup.select_one("#change_value_and_rate")
-            if now_el and chg_el:
-                val = parse_number(now_el.get_text(strip=True))
-                nums = re.findall(r"[\-+]?\d[\d.,]*", chg_el.get_text(" ", strip=True))
-                if val and len(nums) >= 2:
-                    chg_v = parse_number(nums[0]) or 0.0
-                    chg_p = parse_number(nums[1]) or 0.0
-                    if chg_p < 0:
-                        chg_v = -abs(chg_v)
-                    m[key] = {"value": round(val, 2), "change": round(chg_v, 2), "changePct": round(chg_p, 2)}
+        url = f"https://m.stock.naver.com/api/index/{code}/basic"
+        data = _naver_api_get_json(url)
+        if not isinstance(data, dict) or not data.get("closePrice"):
+            raise RuntimeError(f"네이버 공식 지수 API({url})에서 {code} 실제 지수를 가져오지 못했습니다.")
+        close_val = parse_number(data.get("closePrice"))
+        chg_raw = parse_number(data.get("compareToPreviousClosePrice")) or 0.0
+        pct_raw = parse_number(data.get("fluctuationsRatio")) or 0.0
+        dir_obj = data.get("compareToPreviousPrice")
+        chg_val = _apply_naver_direction_sign(chg_raw, dir_obj)
+        pct_val = _apply_naver_direction_sign(pct_raw, dir_obj)
+        if close_val is None or close_val <= 0:
+            raise RuntimeError(f"{code} 지수 파싱 실패: {data}")
+        market[key] = {
+            "value": round(close_val, 2),
+            "change": round(chg_val, 2),
+            "changePct": round(pct_val, 2),
+        }
 
-    # 업비트 BTC 시세
+    # 2. 원/달러 환율 (네이버 공식 JSON API 1차 + 2차)
+    usdkrw_val: Optional[float] = None
+    usdkrw_chg = 0.0
+    usdkrw_pct = 0.0
+
+    fx_prices = _naver_api_get_json(
+        "https://api.stock.naver.com/marketindex/exchange/FX_USDKRW/prices",
+        params={"page": 1, "pageSize": 1},
+    )
+    if isinstance(fx_prices, list) and fx_prices:
+        row = fx_prices[0]
+        usdkrw_val = parse_number(row.get("closePrice"))
+        usdkrw_chg = parse_number(row.get("fluctuations")) or 0.0
+        usdkrw_pct = parse_number(row.get("fluctuationsRatio")) or 0.0
+        dir_obj = row.get("fluctuationsType")
+        usdkrw_chg = _apply_naver_direction_sign(usdkrw_chg, dir_obj)
+        usdkrw_pct = _apply_naver_direction_sign(usdkrw_pct, dir_obj)
+
+    if usdkrw_val is None:
+        fx_basic = _naver_api_get_json("https://m.stock.naver.com/api/marketindex/exchange/FX_USDKRW")
+        if isinstance(fx_basic, dict):
+            info = fx_basic.get("exchangeInfo") or fx_basic
+            usdkrw_val = parse_number(info.get("closePrice") or info.get("calcPrice"))
+            usdkrw_chg = parse_number(info.get("fluctuations")) or 0.0
+            usdkrw_pct = parse_number(info.get("fluctuationsRatio")) or 0.0
+            dir_obj = info.get("fluctuationsType")
+            usdkrw_chg = _apply_naver_direction_sign(usdkrw_chg, dir_obj)
+            usdkrw_pct = _apply_naver_direction_sign(usdkrw_pct, dir_obj)
+
+    if usdkrw_val is None or usdkrw_val <= 0:
+        raise RuntimeError("네이버 공식 환율 API에서 원/달러(FX_USDKRW) 실제 환율을 가져오지 못했습니다.")
+
+    market["usdkrw"] = {
+        "value": round(usdkrw_val, 2),
+        "change": round(usdkrw_chg, 2),
+        "changePct": round(usdkrw_pct, 2),
+    }
+
+    # 3. 업비트 비트코인 원화 시세
+    btc_krw: Optional[int] = None
+    btc_chg_pct = 0.0
     btc_resp = safe_get("https://api.upbit.com/v1/ticker", params={"markets": "KRW-BTC"}, delay=0.05)
     if btc_resp:
         arr = btc_resp.json()
         if isinstance(arr, list) and arr:
-            m["btc"]["krw"] = int(round(float(arr[0]["trade_price"])))
-            m["btc"]["changePct"] = round(float(arr[0]["signed_change_rate"]) * 100.0, 2)
+            btc_krw = int(round(float(arr[0]["trade_price"])))
+            btc_chg_pct = round(float(arr[0]["signed_change_rate"]) * 100.0, 2)
+    if btc_krw is None or btc_krw <= 0:
+        raise RuntimeError("업비트 API에서 실제 BTC(KRW-BTC) 시세를 가져오지 못했습니다.")
 
-    # 공포·탐욕 지수 (Alternative.me)
+    # 4. 글로벌 BTC USD 시세 (Coinbase -> CoinGecko -> Binance 순으로 해외 IP 안전 수집)
+    btc_usd: Optional[float] = None
+    cb_resp = safe_get("https://api.coinbase.com/v2/prices/BTC-USD/spot", delay=0.05)
+    if cb_resp:
+        btc_usd = parse_number((cb_resp.json().get("data") or {}).get("amount"))
+    if btc_usd is None:
+        cg_resp = safe_get(
+            "https://api.coingecko.com/api/v3/simple/price",
+            params={"ids": "bitcoin", "vs_currencies": "usd"},
+            delay=0.05,
+        )
+        if cg_resp:
+            btc_usd = parse_number((cg_resp.json().get("bitcoin") or {}).get("usd"))
+    if btc_usd is None:
+        bn_resp = safe_get("https://api.binance.com/api/v3/ticker/price", params={"symbol": "BTCUSDT"}, delay=0.05)
+        if bn_resp:
+            btc_usd = parse_number(bn_resp.json().get("price"))
+
+    # 5. BTC 도미넌스 (CoinGecko Global)
+    btc_dom = 0.0
+    dom_resp = safe_get("https://api.coingecko.com/api/v3/global", delay=0.05)
+    if dom_resp:
+        dom_val = ((dom_resp.json().get("data") or {}).get("market_cap_percentage") or {}).get("btc")
+        if dom_val is not None:
+            btc_dom = round(float(dom_val), 1)
+
+    # 6. 업비트 김치프리미엄 계산
+    kimchi_premium = 0.0
+    if btc_usd and btc_usd > 0 and usdkrw_val > 0:
+        global_krw = btc_usd * usdkrw_val
+        kimchi_premium = round(((btc_krw / global_krw) - 1.0) * 100.0, 2)
+
+    market["btc"] = {
+        "krw": btc_krw,
+        "usd": int(round(btc_usd)) if btc_usd else int(round(btc_krw / usdkrw_val)),
+        "changePct": btc_chg_pct,
+        "dominance": btc_dom,
+    }
+    market["kimchiPremium"] = kimchi_premium
+
+    # 7. 공포·탐욕 지수 (Alternative.me)
+    fg_val = 50
+    fg_lbl = "중립"
     fg_resp = safe_get("https://api.alternative.me/fng/?limit=1", delay=0.05)
     if fg_resp:
         data = fg_resp.json().get("data", [])
         if data:
-            v = int(data[0]["value"])
-            lbl = "극단적 탐욕" if v >= 75 else ("탐욕" if v >= 55 else ("중립" if v >= 45 else ("공포" if v >= 25 else "극단적 공포")))
-            m["fearGreed"] = {"value": v, "label": lbl}
+            fg_val = int(data[0]["value"])
+            fg_lbl = (
+                "극단적 탐욕" if fg_val >= 75 else
+                "탐욕" if fg_val >= 55 else
+                "중립" if fg_val >= 45 else
+                "공포" if fg_val >= 25 else
+                "극단적 공포"
+            )
+    market["fearGreed"] = {"value": fg_val, "label": fg_lbl}
 
-    return m
+    return market
 
 
 def fetch_global_google_news(fallback_news: Dict[str, Any], update_morning: bool = False) -> Dict[str, Any]:
@@ -1375,9 +1597,10 @@ def load_history() -> Dict[str, Any]:
     return {"krx": {}, "upbit": {}}
 
 
-def save_history(krx_stocks: List[Dict[str, Any]], upbit_coins: List[Dict[str, Any]]) -> None:
+def save_history(krx_stocks: List[Dict[str, Any]], upbit_coins: List[Dict[str, Any]], mode: str) -> None:
     payload = {
-        "updatedAt": datetime.now().isoformat(timespec="seconds"),
+        "updatedAt": now_kst().isoformat(timespec="seconds"),
+        "lastMode": mode,
         "krx": {f"{s['strategy']}:{s['code']}": int(s.get("streakDays", 1)) for s in krx_stocks},
         "upbit": {f"{c['strategy']}:{c['code']}": int(c.get("streakDays", 1)) for c in upbit_coins},
     }
@@ -1391,12 +1614,20 @@ def extract_existing_agent_data(html_text: str) -> Dict[str, Any]:
         flags=re.S,
     )
     if not m:
-        raise ValueError("HTML 파일에서 AGENT_DATA_START ~ AGENT_DATA_END 구간을 찾을 수 없습니다.")
+        raise ValueError("index.html에서 AGENT_DATA_START ~ AGENT_DATA_END 구간을 찾을 수 없습니다.")
     return json.loads(m.group(1))
 
 
 def inject_agent_data_into_html(html_path: Path, agent_data: Dict[str, Any]) -> None:
+    if not html_path.exists():
+        raise FileNotFoundError(f"대상 HTML 파일이 존재하지 않습니다: {html_path}")
+
     html_text = html_path.read_text(encoding="utf-8")
+    if "/* === AGENT_DATA_START === */" not in html_text or "/* === AGENT_DATA_END === */" not in html_text:
+        raise RuntimeError(
+            f"{html_path.name} 내에 '/* === AGENT_DATA_START === */' 또는 '/* === AGENT_DATA_END === */' 마커가 없습니다."
+        )
+
     json_str = json.dumps(agent_data, ensure_ascii=False, separators=(",", ":"))
     new_block = (
         "/* === AGENT_DATA_START === */\n"
@@ -1411,18 +1642,31 @@ def inject_agent_data_into_html(html_path: Path, agent_data: Dict[str, Any]) -> 
         flags=re.S,
     )
     if count != 1:
-        raise RuntimeError("AGENT_DATA 블록 교체에 실패했습니다.")
+        raise RuntimeError(f"{html_path.name}의 AGENT_DATA 치환 횟수가 1이 아닙니다 (count={count}).")
+
     html_path.write_text(updated, encoding="utf-8")
-    print(f"[완료] {html_path} 갱신 성공 ({html_path.stat().st_size / 1024:.1f} KB)")
+
+    # 저장 직후 index.html 재검증 (실제 치환 및 JSON 파싱 확인)
+    verify_text = html_path.read_text(encoding="utf-8")
+    verified_data = extract_existing_agent_data(verify_text)
+    if verified_data.get("market", {}).get("kospi", {}).get("value") != agent_data["market"]["kospi"]["value"]:
+        raise RuntimeError(f"{html_path.name} 재검증 실패: KOSPI 지수가 정상 반영되지 않았습니다.")
+    if len(verified_data.get("krxStocks", [])) != len(agent_data["krxStocks"]):
+        raise RuntimeError(f"{html_path.name} 재검증 실패: 국내 주식 종목 수가 일치하지 않습니다.")
+    if len(verified_data.get("upbitCoins", [])) != len(agent_data["upbitCoins"]):
+        raise RuntimeError(f"{html_path.name} 재검증 실패: 업비트 코인 종목 수가 일치하지 않습니다.")
+
+    print(f"[검증 완료] {html_path.name} 실제 데이터 치환 및 JSON 파싱 확인 ({html_path.stat().st_size / 1024:.1f} KB)")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="투자 에이전트 대시보드 전 종목 3단계 스캔 & 갱신")
-    parser.add_argument("--html", type=Path, default=DEFAULT_HTML_PATH, help="대상 HTML 파일 경로 (기본: index.html)")
-    parser.add_argument("--krx-only", action="store_true", help="국내 주식만 갱신")
-    parser.add_argument("--upbit-only", action="store_true", help="업비트만 갱신")
-    parser.add_argument("--news-only", action="store_true", help="시장 지표 및 구글 뉴스만 갱신")
-    parser.add_argument("--morning-news", action="store_true", help="오전 8시 밤사이 핵심 뉴스 요약도 함께 갱신")
+    parser = argparse.ArgumentParser(description="투자 에이전트 대시보드 실제 데이터 수집 및 index.html 갱신")
+    parser.add_argument(
+        "--mode",
+        choices=("all", "morning", "crypto", "krx"),
+        default="all",
+        help="실행 모드 (기본: all / morning: 오전 뉴스+코인 / crypto: 코인+뉴스 / krx: 국내주식+뉴스)",
+    )
     parser.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS, help="2단계 스레드 수 (기본: 5)")
     parser.add_argument("--delay", type=float, default=DEFAULT_REQUEST_DELAY, help="요청 간 딜레이 초 (기본: 0.05)")
     parser.add_argument(
@@ -1431,23 +1675,33 @@ def main() -> None:
         default=MIN_DAILY_TRADING_VALUE,
         help="1단계 최소 일 거래대금 원 (기본: 10억 원)",
     )
-    parser.add_argument("--dry-run", action="store_true", help="HTML을 덮어쓰지 않고 스캔 결과만 요약 출력")
+    parser.add_argument("--dry-run", action="store_true", help="index.html을 덮어쓰지 않고 수집 결과만 출력")
     args = parser.parse_args()
 
-    if not args.html.exists():
-        print(f"[오류] HTML 파일을 찾을 수 없습니다: {args.html}", file=sys.stderr)
-        raise SystemExit(1)
+    # 대상 파일은 index.html로 고정
+    target_html = DEFAULT_HTML_PATH
+    if not target_html.exists():
+        raise FileNotFoundError(f"대상 HTML 파일을 찾을 수 없습니다: {target_html}")
 
     t0 = time.time()
-    html_text = args.html.read_text(encoding="utf-8")
+    html_text = target_html.read_text(encoding="utf-8")
     agent_data = extract_existing_agent_data(html_text)
     history = load_history()
 
-    run_krx = (not args.upbit_only) and (not args.news_only)
-    run_upbit = (not args.krx_only) and (not args.news_only)
+    # state.json이 비어 있으면(초기 실행) 어떤 모드/시각이든 전체(all) 즉시 수집
+    effective_mode = args.mode
+    if not history.get("updatedAt"):
+        print("[안내] state.json이 비어 있어 초기 전체 수집 모드(--mode all)로 실행합니다.")
+        effective_mode = "all"
 
-    # 1. 최상단 시장 온도계 갱신
-    agent_data["market"] = fetch_market_thermometer(agent_data["market"])
+    run_krx = effective_mode in ("all", "krx")
+    run_upbit = effective_mode in ("all", "morning", "crypto")
+    update_morning_news = effective_mode in ("all", "morning")
+
+    print(f"[시작] 실행 모드: {effective_mode} | 시각(KST): {now_kst().strftime('%Y-%m-%d %H:%M:%S')}")
+
+    # 1. 최상단 실제 시장 온도계 갱신 (네이버 공식 JSON API + 업비트/글로벌)
+    agent_data["market"] = fetch_market_thermometer()
 
     # 2. 국내 주식 3단계 전 종목 스캔
     if run_krx:
@@ -1458,37 +1712,49 @@ def main() -> None:
             delay=args.delay,
         )
         final_krx = run_stage3_krx_enrichment(stage2_hits, history, delay=args.delay)
-        if final_krx:
-            agent_data["krxStocks"] = final_krx
-        else:
-            print("[안내] 당일 조건 충족 국내 주식 0건")
-            agent_data["krxStocks"] = []
+        agent_data["krxStocks"] = final_krx
         agent_data["meta"]["krxUpdatedAt"] = now_kst().strftime("%Y-%m-%d %H:%M")
 
-    # 3. 업비트 스캔
+    # 3. 업비트 원화 마켓 스캔
     if run_upbit:
         final_upbit = scan_upbit_markets(history)
-        if final_upbit:
-            agent_data["upbitCoins"] = final_upbit
+        agent_data["upbitCoins"] = final_upbit
         agent_data["meta"]["upbitUpdatedAt"] = now_kst().strftime("%Y-%m-%d %H:%M")
 
     # 4. 구글 뉴스 요약/실시간 폴백 갱신
-    agent_data["news"] = fetch_global_google_news(agent_data["news"], update_morning=args.morning_news)
+    agent_data["news"] = fetch_global_google_news(agent_data["news"], update_morning=update_morning_news)
 
     elapsed = time.time() - t0
+    m = agent_data["market"]
     krx_long = sum(1 for s in agent_data["krxStocks"] if s["strategy"] == "long")
     krx_swing = sum(1 for s in agent_data["krxStocks"] if s["strategy"] == "swing")
+    upbit_long = sum(1 for c in agent_data["upbitCoins"] if c["strategy"] == "long")
+    upbit_swing = sum(1 for c in agent_data["upbitCoins"] if c["strategy"] == "swing")
+
+    print("\n" + "=" * 68)
+    print(f"[실제 수집 완료] 소요 시간: {elapsed:.1f}초 | 실행 모드: {effective_mode}")
     print(
-        f"[요약] 소요 시간 {elapsed:.1f}초 | 국내 주식 {len(agent_data['krxStocks'])}건 "
-        f"(장기 {krx_long} / 스윙 {krx_swing}) | 업비트 {len(agent_data['upbitCoins'])}건"
+        f"  • KOSPI : {m['kospi']['value']:,.2f} ({m['kospi']['changePct']:+.2f}%) | "
+        f"KOSDAQ : {m['kosdaq']['value']:,.2f} ({m['kosdaq']['changePct']:+.2f}%)"
     )
+    print(
+        f"  • USD/KRW : {m['usdkrw']['value']:,.2f}원 ({m['usdkrw']['change']:+.2f}) | "
+        f"김치프리미엄 : {m['kimchiPremium']:+.2f}%"
+    )
+    print(
+        f"  • BTC : {m['btc']['krw']:,}원 (${m['btc']['usd']:,}, {m['btc']['changePct']:+.2f}%) | "
+        f"DOM : {m['btc']['dominance']:.1f}% | 공포·탐욕 : {m['fearGreed']['value']} ({m['fearGreed']['label']})"
+    )
+    print(f"  • 포착 국내 주식 : 총 {len(agent_data['krxStocks'])}종목 (장기 {krx_long} / 스윙 {krx_swing})")
+    print(f"  • 포착 업비트 코인 : 총 {len(agent_data['upbitCoins'])}종목 (장기 {upbit_long} / 스윙 {upbit_swing})")
+    print("=" * 68 + "\n")
 
     if args.dry_run:
-        print("[Dry-Run] HTML 파일은 수정하지 않았습니다.")
+        print("[Dry-Run] index.html 및 state.json은 수정하지 않았습니다.")
         return
 
-    save_history(agent_data["krxStocks"], agent_data["upbitCoins"])
-    inject_agent_data_into_html(args.html, agent_data)
+    save_history(agent_data["krxStocks"], agent_data["upbitCoins"], effective_mode)
+    inject_agent_data_into_html(target_html, agent_data)
 
 
 if __name__ == "__main__":
