@@ -73,14 +73,19 @@ def now_kst() -> datetime:
 # =============================================================================
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_HTML_PATH = BASE_DIR / "index.html"
+MIRROR_HTML_PATH = BASE_DIR / "investment_agent_dashboard.html"
 HISTORY_PATH = BASE_DIR / "state.json"
 
 DEFAULT_MAX_WORKERS = 5
 DEFAULT_REQUEST_DELAY = 0.05            # 요청 간 딜레이 (초)
 MIN_DAILY_TRADING_VALUE = 1_000_000_000 # 1차 필터: 일 거래대금 10억 원 미만 제외
 
-VISIBLE_CANDLES = {
-    "daily": 75,
+KRX_DAILY_COUNT = 2500                  # 국내 주식 최근 10년치(약 2,500거래일)
+UPBIT_DAILY_MAX_COUNT = 3500            # 업비트 코인 최대 10년치(최대 3,500일봉)
+MAX_HTML_BYTES = 4_850_000              # index.html 최대 허용 용량 (5MB 미만 보장)
+
+TRENDLINE_WINDOWS = {
+    "daily": 250,
     "weekly": 52,
     "monthly": 36,
 }
@@ -430,86 +435,124 @@ def calc_sma_last(values: List[float], period: int, offset: int = 0) -> Optional
     return sum(seg) / len(seg)
 
 
-def enrich_candles_with_indicators(raw_candles: List[Dict[str, Any]], visible_count: int) -> List[Dict[str, Any]]:
+def _round_price(v: float) -> Any:
+    if v >= 100:
+        return int(round(v))
+    if v >= 1:
+        return round(v, 2)
+    return round(v, 4)
+
+
+def _round_volume(v: float) -> Any:
+    if v >= 10:
+        return int(round(v))
+    return round(v, 2)
+
+
+def to_compact_candles(raw_candles: List[Dict[str, Any]]) -> List[List[Any]]:
     """
-    충분한 전체 히스토리로 EMA 8종(5/15/33/56/112/224/448/896), 일목균형표(9,26,52),
-    볼린저밴드(20,2) 상·하한선을 계산한 뒤 화면 표시용 최근 visible_count봉 반환
+    HTML 용량 최적화: 캔들 객체를 압축 배열 ["YYYY-MM-DD", o, h, l, c, v] 형태로 변환
+    (EMA / 일목균형표 / 볼린저밴드 지표는 브라우저 JS에서 종목 클릭 시 즉시 계산)
+    """
+    return [
+        [
+            c["t"],
+            _round_price(float(c["o"])),
+            _round_price(float(c["h"])),
+            _round_price(float(c["l"])),
+            _round_price(float(c["c"])),
+            _round_volume(float(c["v"])),
+        ]
+        for c in raw_candles
+    ]
+
+
+def resample_daily_ohlcv(daily_candles: List[Dict[str, Any]], target_tf: str) -> List[Dict[str, Any]]:
+    """
+    일봉 배열 -> 주봉(ISO 주차) 또는 월봉(YYYY-MM) 리샘플링
+    (프론트엔드 index.html의 resampleDailyCandles()와 100% 동일한 버킷 규칙 사용)
+    """
+    if target_tf == "daily" or not daily_candles:
+        return daily_candles
+
+    buckets: List[Dict[str, Any]] = []
+    cur_key: Optional[Any] = None
+    cur_bar: Optional[Dict[str, Any]] = None
+
+    for c in daily_candles:
+        t_str = c["t"]
+        if target_tf == "monthly":
+            key: Any = t_str[:7]
+        else:
+            iso = datetime.strptime(t_str, "%Y-%m-%d").isocalendar()
+            key = (iso[0], iso[1])
+
+        if key != cur_key:
+            if cur_bar is not None:
+                buckets.append(cur_bar)
+            cur_key = key
+            cur_bar = {
+                "t": t_str,
+                "o": float(c["o"]),
+                "h": float(c["h"]),
+                "l": float(c["l"]),
+                "c": float(c["c"]),
+                "v": float(c["v"]),
+            }
+        else:
+            assert cur_bar is not None
+            cur_bar["t"] = t_str
+            if float(c["h"]) > cur_bar["h"]:
+                cur_bar["h"] = float(c["h"])
+            if float(c["l"]) < cur_bar["l"]:
+                cur_bar["l"] = float(c["l"])
+            cur_bar["c"] = float(c["c"])
+            cur_bar["v"] += float(c["v"])
+
+    if cur_bar is not None:
+        buckets.append(cur_bar)
+    return buckets
+
+
+def compute_last_swing_indicators(raw_candles: List[Dict[str, Any]]) -> Dict[str, float]:
+    """
+    스윙 조건 판별(E: 선행스팬2, J: 볼린저밴드(20,2) 상한선)을 위해
+    마지막 봉의 일목 선행스팬2와 BB 상한선만 초고속으로 계산 (HTML에는 저장하지 않음)
     """
     n = len(raw_candles)
     if n == 0:
-        return []
+        return {"senkouB": 0.0, "bbUpper": 0.0}
 
-    closes = [float(c["c"]) for c in raw_candles]
-    highs = [float(c["h"]) for c in raw_candles]
-    lows = [float(c["l"]) for c in raw_candles]
+    last_idx = n - 1
+    shift = max(0, last_idx - 26)
+    s52 = max(0, shift - 51)
+    seg52 = raw_candles[s52 : shift + 1]
+    senkou_b = (max(float(c["h"]) for c in seg52) + min(float(c["l"]) for c in seg52)) / 2.0
 
-    ema_map = {p: calc_ema_series(closes, p) for p in EMA_PERIODS}
+    s20 = max(0, last_idx - 19)
+    closes20 = [float(c["c"]) for c in raw_candles[s20 : last_idx + 1]]
+    mean20 = sum(closes20) / len(closes20)
+    var20 = sum((x - mean20) ** 2 for x in closes20) / len(closes20)
+    bb_upper = mean20 + 2.0 * math.sqrt(var20)
 
-    tenkan = [0.0] * n
-    kijun = [0.0] * n
-    senkou_a = [0.0] * n
-    senkou_b = [0.0] * n
-    bb_up = [0.0] * n
-    bb_lo = [0.0] * n
-
-    for i in range(n):
-        s9 = max(0, i - 8)
-        tenkan[i] = (max(highs[s9 : i + 1]) + min(lows[s9 : i + 1])) / 2.0
-        s26 = max(0, i - 25)
-        kijun[i] = (max(highs[s26 : i + 1]) + min(lows[s26 : i + 1])) / 2.0
-
-        s20 = max(0, i - 19)
-        seg20 = closes[s20 : i + 1]
-        mean20 = sum(seg20) / len(seg20)
-        var20 = sum((x - mean20) ** 2 for x in seg20) / len(seg20)
-        std20 = math.sqrt(var20)
-        bb_up[i] = mean20 + 2.0 * std20
-        bb_lo[i] = max(0.01, mean20 - 2.0 * std20)
-
-    for i in range(n):
-        shift = max(0, i - 26)
-        senkou_a[i] = (tenkan[shift] + kijun[shift]) / 2.0
-        s52 = max(0, shift - 51)
-        senkou_b[i] = (max(highs[s52 : shift + 1]) + min(lows[s52 : shift + 1])) / 2.0
-
-    def _round_val(v: float) -> Any:
-        return int(round(v)) if v >= 100 else round(v, 2)
-
-    start_idx = max(0, n - visible_count)
-    enriched: List[Dict[str, Any]] = []
-    for i in range(start_idx, n):
-        c = raw_candles[i]
-        row = {
-            "t": c["t"],
-            "o": _round_val(c["o"]),
-            "h": _round_val(c["h"]),
-            "l": _round_val(c["l"]),
-            "c": _round_val(c["c"]),
-            "v": int(c["v"]),
-            "tenkan": _round_val(tenkan[i]),
-            "kijun": _round_val(kijun[i]),
-            "senkouA": _round_val(senkou_a[i]),
-            "senkouB": _round_val(senkou_b[i]),
-            "bbUpper": _round_val(bb_up[i]),
-            "bbLower": _round_val(bb_lo[i]),
-        }
-        for p in EMA_PERIODS:
-            row[f"ema{p}"] = _round_val(ema_map[p][i])
-        enriched.append(row)
-    return enriched
+    return {"senkouB": senkou_b, "bbUpper": bb_upper}
 
 
-def detect_large_wave_trendlines(candles: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], str]:
+def detect_large_wave_trendlines(
+    candles: List[Dict[str, Any]],
+    index_offset: int = 0,
+) -> Tuple[List[Dict[str, Any]], str]:
     """
     가능한 큰 파동 기준으로 평행 채널 / 수평 평행 박스권 + 내부 삼각 수렴 패턴을 동시 작도하고
     현재 종가 기준 'breakout_up' 또는 'breakout_down' 판별
+    (index_offset을 적용해 전체 10년치 배열의 정확한 인덱스에 매핑)
     """
     n = len(candles)
     if n < 12:
         return [], "breakout_up"
 
     def _r(v: float) -> Any:
-        return int(round(v)) if v >= 100 else round(v, 2)
+        return _round_price(v)
 
     q1_end = max(2, int(n * 0.42))
     q2_start = max(q1_end + 1, int(n * 0.48))
@@ -540,8 +583,8 @@ def detect_large_wave_trendlines(candles: List[Dict[str, Any]]) -> Tuple[List[Di
         patterns.append({
             "type": "parallel_horizontal",
             "label": "대파동 수평 평행 박스권",
-            "upper": {"x1": x_start, "y1": _r(top_y), "x2": x_end, "y2": _r(top_y)},
-            "lower": {"x1": x_start, "y1": _r(bot_y), "x2": x_end, "y2": _r(bot_y)},
+            "upper": {"x1": index_offset + x_start, "y1": _r(top_y), "x2": index_offset + x_end, "y2": _r(top_y)},
+            "lower": {"x1": index_offset + x_start, "y1": _r(bot_y), "x2": index_offset + x_end, "y2": _r(bot_y)},
         })
         macro_res_now = top_y
         macro_sup_now = bot_y
@@ -562,8 +605,8 @@ def detect_large_wave_trendlines(candles: List[Dict[str, Any]]) -> Tuple[List[Di
         patterns.append({
             "type": "parallel_channel",
             "label": f"대파동 {ch_dir}",
-            "upper": {"x1": x_start, "y1": _r(u1), "x2": x_end, "y2": _r(u2)},
-            "lower": {"x1": x_start, "y1": _r(l1), "x2": x_end, "y2": _r(l2)},
+            "upper": {"x1": index_offset + x_start, "y1": _r(u1), "x2": index_offset + x_end, "y2": _r(u2)},
+            "lower": {"x1": index_offset + x_start, "y1": _r(l1), "x2": index_offset + x_end, "y2": _r(l2)},
         })
         macro_res_now = u2
         macro_sup_now = l2
@@ -591,8 +634,8 @@ def detect_large_wave_trendlines(candles: List[Dict[str, Any]]) -> Tuple[List[Di
         patterns.append({
             "type": "triangle",
             "label": tri_label,
-            "upper": {"x1": t_hi1, "y1": _r(candles[t_hi1]["h"]), "x2": x_end, "y2": _r(tri_u_end)},
-            "lower": {"x1": t_lo1, "y1": _r(candles[t_lo1]["l"]), "x2": x_end, "y2": _r(tri_l_end)},
+            "upper": {"x1": index_offset + t_hi1, "y1": _r(candles[t_hi1]["h"]), "x2": index_offset + x_end, "y2": _r(tri_u_end)},
+            "lower": {"x1": index_offset + t_lo1, "y1": _r(candles[t_lo1]["l"]), "x2": index_offset + x_end, "y2": _r(tri_l_end)},
         })
 
     # 최종 돌파/이탈 방향 판별 (삼각 수렴 상단 돌파 또는 대파동 중심 상단 돌파)
@@ -607,16 +650,103 @@ def detect_large_wave_trendlines(candles: List[Dict[str, Any]]) -> Tuple[List[Di
     return patterns, trend_signal
 
 
+def detect_recent_trendlines(full_candles: List[Dict[str, Any]], window_size: int) -> Tuple[List[Dict[str, Any]], str]:
+    """전체 10년치 캔들 중 최근 window_size봉을 기준으로 큰 파동 추세선을 작도하고 전체 인덱스로 오프셋"""
+    n = len(full_candles)
+    if n < 12:
+        return [], "breakout_up"
+    offset = max(0, n - window_size)
+    return detect_large_wave_trendlines(full_candles[offset:], index_offset=offset)
+
+
 # =============================================================================
 # 3. [2단계] 후보군 400~600개 차트 전수 수집 및 장기/스윙 조건 판별
 # =============================================================================
+def fetch_naver_daily_10y(
+    code: str,
+    count: int = KRX_DAILY_COUNT,
+    delay: float = DEFAULT_REQUEST_DELAY,
+) -> List[Dict[str, Any]]:
+    """
+    네이버 금융 fchart sise.nhn에서 최근 10년치(약 2,500거래일) 일봉 OHLCV 수집
+    URL: https://fchart.stock.naver.com/sise.nhn?symbol={code}&timeframe=day&count=2500&requestType=0
+    """
+    url = "https://fchart.stock.naver.com/sise.nhn"
+    params = {
+        "symbol": code,
+        "timeframe": "day",
+        "count": str(count),
+        "requestType": "0",
+    }
+    resp = safe_get(url, params=params, timeout=12.0, retries=2, delay=delay)
+    if not resp:
+        return fetch_naver_candles(code, "day", lookback_days=3700, delay=delay)
+
+    candles: List[Dict[str, Any]] = []
+    parsed_xml = False
+    try:
+        root = ET.fromstring(resp.content)
+        for item in root.iter("item"):
+            raw = item.attrib.get("data", "")
+            parts = raw.split("|")
+            if len(parts) < 6:
+                continue
+            dt_str = parts[0].strip()
+            if len(dt_str) != 8 or not dt_str.isdigit():
+                continue
+            o, h, l, c, v = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4]), float(parts[5])
+            if c <= 0 or h <= 0 or l <= 0:
+                continue
+            candles.append({
+                "t": f"{dt_str[:4]}-{dt_str[4:6]}-{dt_str[6:8]}",
+                "o": o,
+                "h": h,
+                "l": l,
+                "c": c,
+                "v": v,
+            })
+        parsed_xml = True
+    except (ET.ParseError, ValueError):
+        parsed_xml = False
+
+    if not parsed_xml or not candles:
+        text = resp.content.decode("euc-kr", errors="ignore")
+        candles = []
+        for m in re.finditer(r'data="(\d{8})\|([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|([^"]+)"', text):
+            dt_str = m.group(1)
+            try:
+                o, h, l, c, v = (
+                    float(m.group(2)),
+                    float(m.group(3)),
+                    float(m.group(4)),
+                    float(m.group(5)),
+                    float(m.group(6)),
+                )
+            except ValueError:
+                continue
+            if c <= 0 or h <= 0 or l <= 0:
+                continue
+            candles.append({
+                "t": f"{dt_str[:4]}-{dt_str[4:6]}-{dt_str[6:8]}",
+                "o": o,
+                "h": h,
+                "l": l,
+                "c": c,
+                "v": v,
+            })
+
+    if not candles:
+        return fetch_naver_candles(code, "day", lookback_days=3700, delay=delay)
+    return candles
+
+
 def fetch_naver_candles(
     code: str,
     timeframe: str = "day",
-    lookback_days: int = 1600,
+    lookback_days: int = 3700,
     delay: float = DEFAULT_REQUEST_DELAY,
 ) -> List[Dict[str, Any]]:
-    """네이버 금융 fchart siseJson.naver에서 일/주/월봉 OHLCV 수집"""
+    """폴백용 네이버 금융 fchart siseJson.naver 일/주/월봉 OHLCV 수집"""
     end_dt = datetime.now()
     start_dt = end_dt - timedelta(days=lookback_days)
     url = "https://fchart.stock.naver.com/siseJson.naver"
@@ -735,14 +865,14 @@ def evaluate_krx_long_stage2(
 def evaluate_krx_swing_stage2(
     stock: Dict[str, Any],
     daily_raw: List[Dict[str, Any]],
-    daily_enriched: List[Dict[str, Any]],
+    last_ind: Dict[str, float],
     daily_signal: str,
 ) -> Optional[Dict[str, Any]]:
     """
     국내 주식 [스윙] 전략 조건 판별:
       A and (B or C) and D and E and J
     """
-    if len(daily_raw) < 120 or not daily_enriched:
+    if len(daily_raw) < 120 or not last_ind:
         return None
 
     d_closes = [c["c"] for c in daily_raw]
@@ -768,11 +898,12 @@ def evaluate_krx_swing_stage2(
     cond_d = bool(ma112 and last_close > ma112)
 
     # E: 일목균형표 주가 > 선행스팬2
-    last_e = daily_enriched[-1]
-    cond_e = last_close > float(last_e["senkouB"])
+    senkou_b = float(last_ind["senkouB"])
+    cond_e = last_close > senkou_b
 
     # J: 볼린저밴드(20,2) 종가 >= 상한선
-    cond_j = last_close >= float(last_e["bbUpper"])
+    bb_upper = float(last_ind["bbUpper"])
+    cond_j = last_close >= bb_upper
 
     if not (cond_a and (cond_b or cond_c) and cond_d and cond_e and cond_j):
         return None
@@ -783,8 +914,8 @@ def evaluate_krx_swing_stage2(
         {"key": "B", "pass": cond_b, "measured": f"5봉 평균거래량 {int(round(avg5_vol)):,}주 (≥50,000)"},
         {"key": "C", "pass": cond_c, "measured": f"5일 평균거래대금 {int(round(avg5_val_million)):,}백만 원 (≥500)"},
         {"key": "D", "pass": cond_d, "measured": f"종가 > 112일 이평 ({(last_close / ma112 - 1) * 100:+.1f}%)"},
-        {"key": "E", "pass": cond_e, "measured": f"일목 선행스팬2({int(last_e['senkouB']):,}) 상향 돌파"},
-        {"key": "J", "pass": cond_j, "measured": f"종가 ≥ BB(20,2) 상한선({int(last_e['bbUpper']):,})"},
+        {"key": "E", "pass": cond_e, "measured": f"일목 선행스팬2({int(round(senkou_b)):,}) 상향 돌파"},
+        {"key": "J", "pass": cond_j, "measured": f"종가 ≥ BB(20,2) 상한선({int(round(bb_upper)):,})"},
         {"key": "T", "pass": cond_t, "measured": "일봉 큰 파동 추세선 상향 돌파" if cond_t else "일봉 지지 추세선 이탈 경계"},
     ]
     return {
@@ -802,35 +933,36 @@ def evaluate_krx_swing_stage2(
 
 
 def analyze_single_krx_candidate(stock: Dict[str, Any], delay: float) -> List[Dict[str, Any]]:
-    """[2단계 워커] 단일 후보 종목의 일·주·월봉 수집 및 장기/스윙 판별"""
+    """
+    [2단계 워커] 단일 후보 종목의 최근 10년치(최대 2,500거래일) 일봉 수집
+    -> 메모리 내 주봉·월봉 리샘플링 & 장기/스윙 판별
+    -> HTML에는 압축 배열 candles.daily만 저장 (이평선·일목·BB는 브라우저 JS가 즉시 계산)
+    """
     code = stock["code"]
-    # 일봉(약 2.5년 -> 600+봉), 주봉(약 10년 -> 500+봉), 월봉(약 5년 -> 60봉)
-    daily_raw = fetch_naver_candles(code, "day", lookback_days=1050, delay=delay)
-    weekly_raw = fetch_naver_candles(code, "week", lookback_days=3800, delay=delay)
-    if len(daily_raw) < 30 or len(weekly_raw) < 30:
+    daily_raw = fetch_naver_daily_10y(code, count=KRX_DAILY_COUNT, delay=delay)
+    if len(daily_raw) < 30:
         return []
 
-    daily_enriched = enrich_candles_with_indicators(daily_raw, VISIBLE_CANDLES["daily"])
-    weekly_enriched = enrich_candles_with_indicators(weekly_raw, VISIBLE_CANDLES["weekly"])
+    weekly_raw = resample_daily_ohlcv(daily_raw, "weekly")
+    if len(weekly_raw) < 30:
+        return []
 
-    daily_tl, daily_signal = detect_large_wave_trendlines(daily_enriched)
-    weekly_tl, weekly_signal = detect_large_wave_trendlines(weekly_enriched)
+    daily_tl, daily_signal = detect_recent_trendlines(daily_raw, TRENDLINE_WINDOWS["daily"])
+    weekly_tl, weekly_signal = detect_recent_trendlines(weekly_raw, TRENDLINE_WINDOWS["weekly"])
+    last_ind = compute_last_swing_indicators(daily_raw)
 
     long_hit = evaluate_krx_long_stage2(stock, daily_raw, weekly_raw, weekly_signal)
-    swing_hit = evaluate_krx_swing_stage2(stock, daily_raw, daily_enriched, daily_signal)
+    swing_hit = evaluate_krx_swing_stage2(stock, daily_raw, last_ind, daily_signal)
 
     if not long_hit and not swing_hit:
         return []
 
-    # 포착된 경우에만 월봉 수집 (불필요한 요청 절약!)
-    monthly_raw = fetch_naver_candles(code, "month", lookback_days=3650, delay=delay)
-    monthly_enriched = enrich_candles_with_indicators(monthly_raw, VISIBLE_CANDLES["monthly"])
-    monthly_tl, _ = detect_large_wave_trendlines(monthly_enriched)
+    monthly_raw = resample_daily_ohlcv(daily_raw, "monthly")
+    monthly_tl, _ = detect_recent_trendlines(monthly_raw, TRENDLINE_WINDOWS["monthly"])
 
+    # 압축 배열 daily 1종만 저장 -> 브라우저에서 일/주/월 리샘플링 & 지표 즉시 계산
     candles_bundle = {
-        "daily": daily_enriched,
-        "weekly": weekly_enriched,
-        "monthly": monthly_enriched,
+        "daily": to_compact_candles(daily_raw),
     }
     trendlines_bundle = {
         "daily": daily_tl,
@@ -1113,6 +1245,13 @@ def run_stage3_krx_enrichment(
     final_stocks: List[Dict[str, Any]] = []
     prev_krx_streaks: Dict[str, int] = history.get("krx", {})
 
+    # 거래대금 상위 순 정렬 (유동성 높은 종목 우선 표시 및 용량 예산 초과 시 하위 종목부터 안전 절삭)
+    captured_hits = sorted(
+        captured_hits,
+        key=lambda h: float(h.get("stock", {}).get("tradingValue", 0)),
+        reverse=True,
+    )
+
     for hit in captured_hits:
         st = hit["stock"]
         code = st["code"]
@@ -1184,7 +1323,13 @@ def run_stage3_krx_enrichment(
 # =============================================================================
 # 5. 업비트(코인) 스캐너 (거래량 조건 제외) & 시장 온도계 & 글로벌 구글 뉴스
 # =============================================================================
-def fetch_upbit_candles(market_code: str, unit: str, count: int, delay: float = 0.12) -> List[Dict[str, Any]]:
+def fetch_upbit_candles(
+    market_code: str,
+    unit: str,
+    count: int,
+    delay: float = 0.12,
+    initial_to: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     endpoint_map = {
         "daily": "https://api.upbit.com/v1/candles/days",
         "weekly": "https://api.upbit.com/v1/candles/weeks",
@@ -1192,7 +1337,8 @@ def fetch_upbit_candles(market_code: str, unit: str, count: int, delay: float = 
     }
     url = endpoint_map[unit]
     collected: List[Dict[str, Any]] = []
-    to_param: Optional[str] = None
+    to_param: Optional[str] = initial_to
+    prev_to: Optional[str] = None
 
     while len(collected) < count:
         batch = min(200, count - len(collected))
@@ -1202,33 +1348,65 @@ def fetch_upbit_candles(market_code: str, unit: str, count: int, delay: float = 
         resp = safe_get(url, params=params, timeout=10.0, retries=2, delay=delay)
         if not resp:
             break
-        arr = resp.json()
+        try:
+            arr = resp.json()
+        except Exception:
+            break
         if not isinstance(arr, list) or not arr:
             break
         collected.extend(arr)
-        to_param = arr[-1].get("candle_date_time_utc")
-        if len(arr) < batch:
+        next_to = arr[-1].get("candle_date_time_utc")
+        if not next_to or next_to == prev_to or len(arr) < batch:
             break
+        prev_to = next_to
+        to_param = next_to
 
-    collected.reverse()
-    out: List[Dict[str, Any]] = []
+    by_date: Dict[str, Dict[str, Any]] = {}
     for row in collected:
         dt = str(row.get("candle_date_time_kst", ""))[:10]
         if not dt:
             continue
-        out.append({
+        by_date[dt] = {
             "t": dt,
             "o": float(row["opening_price"]),
             "h": float(row["high_price"]),
             "l": float(row["low_price"]),
             "c": float(row["trade_price"]),
             "v": float(row["candle_acc_trade_volume"]),
-        })
-    return out
+        }
+    return [by_date[k] for k in sorted(by_date.keys())]
+
+
+def extend_upbit_daily_to_10y(
+    market_code: str,
+    initial_daily: List[Dict[str, Any]],
+    max_count: int = UPBIT_DAILY_MAX_COUNT,
+    delay: float = 0.13,
+) -> List[Dict[str, Any]]:
+    """포착된 업비트 코인의 일봉을 상장 시점까지 최대 10년치(최대 3,500일봉) 분할 수집"""
+    if not initial_daily or len(initial_daily) >= max_count:
+        return initial_daily[-max_count:]
+
+    remaining = max_count - len(initial_daily)
+    oldest_dt = initial_daily[0]["t"]
+    older = fetch_upbit_candles(
+        market_code,
+        "daily",
+        remaining,
+        delay=delay,
+        initial_to=f"{oldest_dt}T00:00:00",
+    )
+    merged: Dict[str, Dict[str, Any]] = {}
+    for c in older:
+        merged[c["t"]] = c
+    for c in initial_daily:
+        merged[c["t"]] = c
+    keys = sorted(merged.keys())[-max_count:]
+    return [merged[k] for k in keys]
 
 
 def scan_upbit_markets(history: Dict[str, Any], top_n: int = 80) -> List[Dict[str, Any]]:
-    """업비트 원화 마켓 스캔 (거래량/거래대금 조건 제외하고 장기/스윙 판별)"""
+    """업비트 원화 마켓 스캔 (거래량/거래대금 조건 제외, 포착 코인은 최대 10년치 3,500일봉 수집)"""
     print("[업비트] 원화 마켓 종목 목록 수집 중...")
     resp = safe_get("https://api.upbit.com/v1/market/all", params={"isDetails": "false"}, delay=0.12)
     if not resp:
@@ -1251,19 +1429,16 @@ def scan_upbit_markets(history: Dict[str, Any], top_n: int = 80) -> List[Dict[st
     for tk in tickers:
         m_code = tk["market"]
         k_name = name_map.get(m_code, m_code)
-        daily_raw = fetch_upbit_candles(m_code, "daily", 460, delay=0.13)
-        weekly_raw = fetch_upbit_candles(m_code, "weekly", 200, delay=0.13)
-        if len(daily_raw) < 60 or len(weekly_raw) < 30:
+        # 1차 판별용 일봉 500봉 + 주봉 200봉 수집
+        daily_raw = fetch_upbit_candles(m_code, "daily", 500, delay=0.13)
+        weekly_screen = fetch_upbit_candles(m_code, "weekly", 200, delay=0.13)
+        if len(daily_raw) < 60 or len(weekly_screen) < 30:
             continue
         scanned += 1
 
-        daily_enr = enrich_candles_with_indicators(daily_raw, VISIBLE_CANDLES["daily"])
-        weekly_enr = enrich_candles_with_indicators(weekly_raw, VISIBLE_CANDLES["weekly"])
-        daily_tl, daily_sig = detect_large_wave_trendlines(daily_enr)
-        weekly_tl, weekly_sig = detect_large_wave_trendlines(weekly_enr)
-
+        last_ind = compute_last_swing_indicators(daily_raw)
         d_closes = [c["c"] for c in daily_raw]
-        w_closes = [c["c"] for c in weekly_raw]
+        w_closes = [c["c"] for c in weekly_screen]
         last_c = d_closes[-1]
 
         # [업비트 장기] (거래량 조건 제외): (A or B or C) and (E or F or G) and J
@@ -1277,7 +1452,7 @@ def scan_upbit_markets(history: Dict[str, Any], top_n: int = 80) -> List[Dict[st
         d224 = (last_c / w_ma224 * 100.0) if w_ma224 else 0.0
         d448 = (last_c / w_ma448 * 100.0) if w_ma448 else 0.0
         le, lf, lg = (90.0 <= d112 <= 110.0), (90.0 <= d224 <= 110.0), (90.0 <= d448 <= 110.0)
-        low52 = min(c["l"] for c in weekly_raw[-52:])
+        low52 = min(c["l"] for c in weekly_screen[-52:])
         from52 = ((last_c - low52) / low52 * 100.0) if low52 > 0 else 999.0
         lj = 0.0 <= from52 <= 50.0
         long_pass = (la or lb or lc) and (le or lf or lg) and lj
@@ -1288,21 +1463,29 @@ def scan_upbit_markets(history: Dict[str, Any], top_n: int = 80) -> List[Dict[st
         d_ma448 = calc_sma_last(d_closes, 448)
         sa = bool(d_ma112 and d_ma224 and d_ma448 and (d_ma112 < d_ma224 < d_ma448))
         sd = bool(d_ma112 and last_c > d_ma112)
-        se = last_c > float(daily_enr[-1]["senkouB"])
-        sj = last_c >= float(daily_enr[-1]["bbUpper"])
+        se = last_c > float(last_ind["senkouB"])
+        sj = last_c >= float(last_ind["bbUpper"])
         swing_pass = sa and sd and se and sj
 
         if not (long_pass or swing_pass):
             continue
 
-        monthly_raw = fetch_upbit_candles(m_code, "monthly", 36, delay=0.11)
-        monthly_enr = enrich_candles_with_indicators(monthly_raw, VISIBLE_CANDLES["monthly"])
-        monthly_tl, _ = detect_large_wave_trendlines(monthly_enr)
+        # 포착 코인에 대해서만 상장 이후 최대 10년치(최대 3,500일봉) 분할 수집
+        daily_10y = extend_upbit_daily_to_10y(m_code, daily_raw, max_count=UPBIT_DAILY_MAX_COUNT, delay=0.13)
+        weekly_10y = resample_daily_ohlcv(daily_10y, "weekly")
+        monthly_10y = resample_daily_ohlcv(daily_10y, "monthly")
+        print(f"  [업비트 포착] {k_name}({m_code}) -> 일봉 {len(daily_10y):,}개 / 주봉 {len(weekly_10y):,}개 확보")
+
+        daily_tl, daily_sig = detect_recent_trendlines(daily_10y, TRENDLINE_WINDOWS["daily"])
+        weekly_tl, weekly_sig = detect_recent_trendlines(weekly_10y, TRENDLINE_WINDOWS["weekly"])
+        monthly_tl, _ = detect_recent_trendlines(monthly_10y, TRENDLINE_WINDOWS["monthly"])
+        compact_daily = to_compact_candles(daily_10y)
+
         news_summary = build_asset_news_summary(k_name, "upbit", delay=0.05)
 
         chg_pct = round(float(tk.get("signed_change_rate", 0.0)) * 100.0, 2)
         chg_amt = float(tk.get("signed_change_price", 0.0))
-        price_val = int(round(last_c)) if last_c >= 100 else round(last_c, 2)
+        price_val = _round_price(last_c)
 
         for strat, passed in (("long", long_pass), ("swing", swing_pass)):
             if not passed:
@@ -1350,11 +1533,11 @@ def scan_upbit_markets(history: Dict[str, Any], top_n: int = 80) -> List[Dict[st
                 "metrics": metrics,
                 "checks": checks,
                 "newsSummary": news_summary,
-                "candles": {"daily": daily_enr, "weekly": weekly_enr, "monthly": monthly_enr},
+                "candles": {"daily": compact_daily},
                 "trendlines": {"daily": daily_tl, "weekly": weekly_tl, "monthly": monthly_tl},
             })
 
-    print(f"[업비트] 스캔 완료: 총 {len(results)}건 포착")
+    print(f"[업비트] 스캔 완료 ({scanned}개 검사): 총 {len(results)}건 포착")
     return results
 
 
@@ -1618,6 +1801,55 @@ def extract_existing_agent_data(html_text: str) -> Dict[str, Any]:
     return json.loads(m.group(1))
 
 
+def enforce_html_size_budget(
+    html_text: str,
+    agent_data: Dict[str, Any],
+    max_bytes: int = MAX_HTML_BYTES,
+) -> str:
+    """
+    전체 index.html 파일 크기가 5MB 미만(기본 4.85MB 이하)이 되도록 보장.
+    초과 시 장기/스윙 균형을 유지하며 거래대금 하위 종목부터 최소한으로 절삭.
+    """
+    shell_text = re.sub(
+        r"/\* === AGENT_DATA_START === \*/.*?/\* === AGENT_DATA_END === \*/",
+        "/* === AGENT_DATA_START === */\nconst AGENT_DATA = ;\n/* === AGENT_DATA_END === */",
+        html_text,
+        count=1,
+        flags=re.S,
+    )
+    overhead = len(shell_text.encode("utf-8"))
+
+    json_str = json.dumps(agent_data, ensure_ascii=False, separators=(",", ":"))
+    total_bytes = overhead + len(json_str.encode("utf-8"))
+    if total_bytes <= max_bytes:
+        return json_str
+
+    orig_krx = len(agent_data.get("krxStocks", []))
+    krx_list = list(agent_data.get("krxStocks", []))
+    while total_bytes > max_bytes and len(krx_list) > 10:
+        long_cnt = sum(1 for s in krx_list if s.get("strategy") == "long")
+        swing_cnt = len(krx_list) - long_cnt
+        drop_strat = "long" if long_cnt >= swing_cnt else "swing"
+        drop_idx = None
+        for idx in range(len(krx_list) - 1, -1, -1):
+            if krx_list[idx].get("strategy") == drop_strat:
+                drop_idx = idx
+                break
+        if drop_idx is None:
+            krx_list.pop()
+        else:
+            krx_list.pop(drop_idx)
+        agent_data["krxStocks"] = krx_list
+        json_str = json.dumps(agent_data, ensure_ascii=False, separators=(",", ":"))
+        total_bytes = overhead + len(json_str.encode("utf-8"))
+
+    print(
+        f"[용량 최적화] index.html 5MB 미만 유지를 위해 국내 주식 {orig_krx} -> {len(krx_list)}종목으로 조정 "
+        f"(최종 {total_bytes / (1024 * 1024):.2f} MB)"
+    )
+    return json_str
+
+
 def inject_agent_data_into_html(html_path: Path, agent_data: Dict[str, Any]) -> None:
     if not html_path.exists():
         raise FileNotFoundError(f"대상 HTML 파일이 존재하지 않습니다: {html_path}")
@@ -1628,7 +1860,7 @@ def inject_agent_data_into_html(html_path: Path, agent_data: Dict[str, Any]) -> 
             f"{html_path.name} 내에 '/* === AGENT_DATA_START === */' 또는 '/* === AGENT_DATA_END === */' 마커가 없습니다."
         )
 
-    json_str = json.dumps(agent_data, ensure_ascii=False, separators=(",", ":"))
+    json_str = enforce_html_size_budget(html_text, agent_data, max_bytes=MAX_HTML_BYTES)
     new_block = (
         "/* === AGENT_DATA_START === */\n"
         f"const AGENT_DATA = {json_str};\n"
@@ -1656,7 +1888,18 @@ def inject_agent_data_into_html(html_path: Path, agent_data: Dict[str, Any]) -> 
     if len(verified_data.get("upbitCoins", [])) != len(agent_data["upbitCoins"]):
         raise RuntimeError(f"{html_path.name} 재검증 실패: 업비트 코인 종목 수가 일치하지 않습니다.")
 
-    print(f"[검증 완료] {html_path.name} 실제 데이터 치환 및 JSON 파싱 확인 ({html_path.stat().st_size / 1024:.1f} KB)")
+    size_bytes = html_path.stat().st_size
+    if size_bytes >= 5_000_000:
+        raise RuntimeError(f"{html_path.name} 용량이 5MB를 초과했습니다 ({size_bytes / (1024 * 1024):.2f} MB).")
+
+    # 동일 폴더에 investment_agent_dashboard.html이 존재하면 동일 내용으로 동기화
+    if MIRROR_HTML_PATH != html_path and MIRROR_HTML_PATH.exists():
+        MIRROR_HTML_PATH.write_text(updated, encoding="utf-8")
+
+    print(
+        f"[검증 완료] {html_path.name} 실제 데이터 치환 및 JSON 파싱 확인 "
+        f"({size_bytes / (1024 * 1024):.2f} MB / {size_bytes / 1024:.1f} KB)"
+    )
 
 
 def main() -> None:
@@ -1745,16 +1988,18 @@ def main() -> None:
         f"  • BTC : {m['btc']['krw']:,}원 (${m['btc']['usd']:,}, {m['btc']['changePct']:+.2f}%) | "
         f"DOM : {m['btc']['dominance']:.1f}% | 공포·탐욕 : {m['fearGreed']['value']} ({m['fearGreed']['label']})"
     )
-    print(f"  • 포착 국내 주식 : 총 {len(agent_data['krxStocks'])}종목 (장기 {krx_long} / 스윙 {krx_swing})")
-    print(f"  • 포착 업비트 코인 : 총 {len(agent_data['upbitCoins'])}종목 (장기 {upbit_long} / 스윙 {upbit_swing})")
+    krx_max_bars = max((len((s.get("candles") or {}).get("daily", [])) for s in agent_data["krxStocks"]), default=0)
+    upbit_max_bars = max((len((c.get("candles") or {}).get("daily", [])) for c in agent_data["upbitCoins"]), default=0)
+    print(f"  • 포착 국내 주식 : 총 {len(agent_data['krxStocks'])}종목 (장기 {krx_long} / 스윙 {krx_swing}, 최대 {krx_max_bars:,}일봉)")
+    print(f"  • 포착 업비트 코인 : 총 {len(agent_data['upbitCoins'])}종목 (장기 {upbit_long} / 스윙 {upbit_swing}, 최대 {upbit_max_bars:,}일봉)")
     print("=" * 68 + "\n")
 
     if args.dry_run:
         print("[Dry-Run] index.html 및 state.json은 수정하지 않았습니다.")
         return
 
-    save_history(agent_data["krxStocks"], agent_data["upbitCoins"], effective_mode)
     inject_agent_data_into_html(target_html, agent_data)
+    save_history(agent_data["krxStocks"], agent_data["upbitCoins"], effective_mode)
 
 
 if __name__ == "__main__":
