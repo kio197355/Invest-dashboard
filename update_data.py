@@ -1,0 +1,1495 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+투자 에이전트 데이터 자동 수집 & HTML 대시보드 갱신 스크립트 (update_data.py)
+
+국내 주식 3단계 전 종목 스캔 아키텍처:
+  [1단계] 네이버 금융 시가총액(코스피 sosok=0 / 코스닥 sosok=1) 마지막 페이지까지 전 종목(~2,500개) 수집
+          -> 스팩(SPAC), ETF/ETN, 관리종목, 거래정지, 일 거래대금 10억 원 미만 제외
+          -> 유망 후보군 약 400~600개 추출
+  [2단계] 후보군 전체에 대해 ThreadPoolExecutor(max_workers=5) + 요청 간 0.05초 딜레이 적용
+          -> 일·주·월봉 캔들 수집 및 EMA 8종 / 일목균형표 / 볼린저밴드 / 큰 파동 추세선 분석
+          -> 장기(주봉·재무) 및 스윙(일봉·돌파) 조건식 + 추세선 돌파/이탈 판별
+  [3단계] 최종 포착 종목에 대해서만 상세 재무제표(최근 3개년+최근 분기)와
+          구글 뉴스(상승 호재 / 하락 악재·리스크) 수집 -> 속도와 안정성 확보
+
+사용 예시:
+  python update_data.py                  # 국내 주식 + 업비트 + 시장지표 + 구글 뉴스 전체 갱신
+  python update_data.py --krx-only       # 국내 주식(매일 20:05)만 갱신 (기존 업비트 데이터 유지)
+  python update_data.py --upbit-only     # 업비트(매일 09:05)만 갱신 (기존 국내 주식 데이터 유지)
+  python update_data.py --morning-news   # 오전 8시 밤사이 핵심 뉴스 요약 갱신
+
+필수 패키지:
+  pip install requests beautifulsoup4
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import concurrent.futures
+import json
+import math
+import re
+import sys
+import threading
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+try:
+    import requests
+    from bs4 import BeautifulSoup
+except ImportError as exc:
+    print(
+        "[오류] 필수 패키지가 설치되어 있지 않습니다. 아래 명령어로 설치해 주세요:\n"
+        "  pip install -r requirements.txt",
+        file=sys.stderr,
+    )
+    raise SystemExit(1) from exc
+
+try:
+    import lxml  # noqa: F401
+    BS_PARSER = "lxml"
+except ImportError:
+    BS_PARSER = "html.parser"
+
+KST = timezone(timedelta(hours=9))
+
+
+def now_kst() -> datetime:
+    return datetime.now(KST)
+
+
+# =============================================================================
+# 0. 전역 설정 및 상수
+# =============================================================================
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_HTML_PATH = BASE_DIR / "index.html"
+HISTORY_PATH = BASE_DIR / "state.json"
+
+DEFAULT_MAX_WORKERS = 5
+DEFAULT_REQUEST_DELAY = 0.05            # 요청 간 딜레이 (초)
+MIN_DAILY_TRADING_VALUE = 1_000_000_000 # 1차 필터: 일 거래대금 10억 원 미만 제외
+
+VISIBLE_CANDLES = {
+    "daily": 75,
+    "weekly": 52,
+    "monthly": 36,
+}
+
+EMA_PERIODS = (5, 15, 33, 56, 112, 224, 448, 896)
+
+HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/128.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://finance.naver.com/",
+    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+}
+
+# 스팩 / ETF / ETN / 리츠 등 제외 패턴
+ETF_BRAND_PREFIXES = (
+    "KODEX", "TIGER", "KBSTAR", "RISE", "ACE", "SOL", "HANARO", "KOSEF",
+    "PLUS", "ARIRANG", "TIMEFOLIO", "WOORI", "WON", "KIWOOM", "KOACT",
+    "FOCUS", "TREX", "SMART", "KTOP", "MIGHTY", "HK ", "QV ", "TRUE ",
+    "N2 ", "하나 ", "신한 ", "삼성 ", "메리츠 ", "대신 ", "미래에셋 ", "한국투자 ",
+    "KB ", "NH ", "한투 ", "키움 ",
+)
+EXCLUDED_NAME_REGEX = re.compile(
+    r"(스팩|SPAC|ETN|ETF|인버스|레버리지|선물|국고채|미국채|회사채|머니마켓|CD금리|KOFR|액티브|합성|리츠|인프라|맥쿼리인프라)",
+    re.IGNORECASE,
+)
+
+BULLISH_KEYWORDS = (
+    "수주", "계약", "공급", "호실적", "흑자", "상승", "돌파", "신고가", "급등", "강세",
+    "최대", "성장", "확대", "기대", "상향", "승인", "허가", "매수", "순유입", "반등",
+    "출시", "협업", "파트너십", "증액", "인수", "자사주", "배당", "모멘텀", "랠리",
+)
+BEARISH_KEYWORDS = (
+    "하락", "급락", "약세", "적자", "우려", "리스크", "부담", "감소", "둔화", "이탈",
+    "매도", "청산", "하향", "규제", "소송", "유상증자", "전환사채", "오버행", "언락",
+    "지연", "철회", "손실", "차익실현", "악재", "경고", "충격", "위축", "축소",
+)
+
+# 스레드 로컬 requests.Session + 전역 최소 딜레이 보조
+_thread_local = threading.local()
+
+
+def get_session() -> requests.Session:
+    sess = getattr(_thread_local, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update(HTTP_HEADERS)
+        _thread_local.session = sess
+    return sess
+
+
+def safe_get(
+    url: str,
+    params: Optional[Dict[str, Any]] = None,
+    timeout: float = 10.0,
+    retries: int = 2,
+    delay: float = 0.0,
+) -> Optional[requests.Response]:
+    sess = get_session()
+    for attempt in range(retries + 1):
+        try:
+            if delay > 0:
+                time.sleep(delay)
+            resp = sess.get(url, params=params, timeout=timeout)
+            if resp.status_code == 200:
+                return resp
+        except requests.RequestException:
+            if attempt < retries:
+                time.sleep(0.25 * (attempt + 1))
+    return None
+
+
+def parse_number(text: str) -> Optional[float]:
+    if text is None:
+        return None
+    cleaned = re.sub(r"[^\d.\-+]", "", str(text).replace(",", ""))
+    if not cleaned or cleaned in ("-", "+", ".", "-.", "+."):
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def fmt_market_cap_kr(eok_won: float) -> str:
+    """시가총액(억 원 단위) -> '17조 200억' 또는 '9,850억' 포맷"""
+    val = int(round(eok_won))
+    if val >= 10_000:
+        jo = val // 10_000
+        rem = val % 10_000
+        return f"{jo:,}조 {rem:,}억" if rem > 0 else f"{jo:,}조"
+    return f"{val:,}억"
+
+
+# =============================================================================
+# 1. [1단계] 코스피·코스닥 전 종목(~2,500개) 수집 및 1차 필터(~400~600개)
+# =============================================================================
+def fetch_excluded_krx_codes() -> Set[str]:
+    """네이버 금융 관리종목 및 거래정지 종목 코드 수집"""
+    excluded: Set[str] = set()
+    urls = [
+        "https://finance.naver.com/sise/management.naver",
+        "https://finance.naver.com/sise/trading_halt.naver",
+    ]
+    for url in urls:
+        resp = safe_get(url, delay=DEFAULT_REQUEST_DELAY)
+        if not resp:
+            continue
+        html = resp.content.decode("cp949", errors="ignore")
+        for m in re.finditer(r"/item/main\.naver\?code=(\d{6})", html):
+            excluded.add(m.group(1))
+    print(f"[1단계] 관리종목·거래정지 제외 코드 {len(excluded)}개 확인")
+    return excluded
+
+
+def is_excluded_instrument(name: str, code: str, excluded_codes: Set[str]) -> bool:
+    if code in excluded_codes:
+        return True
+    upper_name = name.strip().upper()
+    if not upper_name:
+        return True
+    # ETF/ETN 운용사 접두어 확인 (단, '삼성전자', '하나금융지주' 등은 공백 뒤 체크로 보호)
+    for pref in ETF_BRAND_PREFIXES:
+        if upper_name.startswith(pref):
+            return True
+    if EXCLUDED_NAME_REGEX.search(name):
+        return True
+    # 우선주(끝자리 0이 아닌 보통주 외 종목 일부는 유지/제외 선택 가능; 스팩/ETN은 위에서 제거)
+    return False
+
+
+def _parse_market_sum_page(html: str, market_label: str) -> Tuple[List[Dict[str, Any]], int]:
+    """sise_market_sum.naver 1페이지 파싱 -> (종목 리스트, 마지막 페이지 번호)"""
+    soup = BeautifulSoup(html, BS_PARSER)
+    last_page = 1
+    pg_rr = soup.select_one("td.pgRR a")
+    if pg_rr and pg_rr.get("href"):
+        m = re.search(r"page=(\d+)", pg_rr["href"])
+        if m:
+            last_page = int(m.group(1))
+
+    rows_out: List[Dict[str, Any]] = []
+    table = soup.select_one("table.type_2")
+    if not table:
+        return rows_out, last_page
+
+    for tr in table.select("tr"):
+        tds = tr.select("td")
+        if len(tds) < 10:
+            continue
+        link = tds[1].select_one("a[href*='code=']")
+        if not link:
+            continue
+        m_code = re.search(r"code=(\d{6})", link.get("href", ""))
+        if not m_code:
+            continue
+
+        code = m_code.group(1)
+        name = link.get_text(strip=True)
+        price = parse_number(tds[2].get_text(strip=True)) or 0.0
+        raw_chg = parse_number(tds[3].get_text(strip=True)) or 0.0
+        chg_pct = parse_number(tds[4].get_text(strip=True)) or 0.0
+        # 전일비 부호 보정 (등락률 기준)
+        change_amt = -abs(raw_chg) if chg_pct < 0 else abs(raw_chg)
+        market_cap_eok = parse_number(tds[6].get_text(strip=True)) or 0.0  # 네이버 시가총액 단위: 억 원
+        volume = int(parse_number(tds[9].get_text(strip=True)) or 0)
+        trading_value = int(price * volume)
+
+        # 행 내부 관리/정지 뱃지 감지
+        row_html = str(tds[1])
+        is_flagged = ("관리" in row_html) or ("정지" in row_html) or ("ico_adm" in row_html)
+
+        rows_out.append({
+            "code": code,
+            "name": name,
+            "marketLabel": market_label,
+            "price": int(round(price)),
+            "changeAmt": int(round(change_amt)),
+            "changePct": round(chg_pct, 2),
+            "marketCapEok": market_cap_eok,
+            "volume": volume,
+            "tradingValue": trading_value,
+            "isFlagged": is_flagged,
+        })
+    return rows_out, last_page
+
+
+def fetch_krx_universe_and_filter(
+    min_trading_value: int = MIN_DAILY_TRADING_VALUE,
+) -> List[Dict[str, Any]]:
+    """
+    [1단계] 코스피(sosok=0) + 코스닥(sosok=1) 마지막 페이지까지 전 종목 수집 후 1차 필터링
+    """
+    excluded_codes = fetch_excluded_krx_codes()
+    all_stocks: List[Dict[str, Any]] = []
+    seen_codes: Set[str] = set()
+
+    for sosok, label in ((0, "KOSPI"), (1, "KOSDAQ")):
+        first_url = f"https://finance.naver.com/sise/sise_market_sum.naver?sosok={sosok}&page=1"
+        resp = safe_get(first_url, delay=DEFAULT_REQUEST_DELAY)
+        if not resp:
+            print(f"[경고] {label} 1페이지 수집 실패")
+            continue
+
+        html = resp.content.decode("cp949", errors="ignore")
+        page_rows, last_page = _parse_market_sum_page(html, label)
+        for r in page_rows:
+            if r["code"] not in seen_codes:
+                seen_codes.add(r["code"])
+                all_stocks.append(r)
+
+        print(f"[1단계] {label} 총 {last_page}페이지 순회 시작...")
+        for page in range(2, last_page + 1):
+            url = f"https://finance.naver.com/sise/sise_market_sum.naver?sosok={sosok}&page={page}"
+            r_pg = safe_get(url, delay=DEFAULT_REQUEST_DELAY)
+            if not r_pg:
+                continue
+            pg_html = r_pg.content.decode("cp949", errors="ignore")
+            rows, _ = _parse_market_sum_page(pg_html, label)
+            if not rows:
+                break
+            for r in rows:
+                if r["code"] not in seen_codes:
+                    seen_codes.add(r["code"])
+                    all_stocks.append(r)
+
+    print(f"[1단계] 코스피·코스닥 전 종목 수집 완료: 총 {len(all_stocks):,}개")
+
+    # 1차 필터: 스팩/ETF/ETN/관리/거래정지 및 일 거래대금 10억 원 미만 초소외주 제외
+    candidates: List[Dict[str, Any]] = []
+    for s in all_stocks:
+        if s["isFlagged"]:
+            continue
+        if s["price"] <= 0 or s["volume"] <= 0:
+            continue
+        if s["tradingValue"] < min_trading_value:
+            continue
+        if is_excluded_instrument(s["name"], s["code"], excluded_codes):
+            continue
+        candidates.append(s)
+
+    # 거래대금 상위 순 정렬 (로그 가독성 및 안정성)
+    candidates.sort(key=lambda x: x["tradingValue"], reverse=True)
+    print(
+        f"[1단계] 1차 필터 완료 (일 거래대금 ≥ {min_trading_value // 100_000_000:,}억 원, "
+        f"스팩·ETF/ETN·관리·정지 제외): 후보군 {len(candidates):,}개 추출"
+    )
+    return candidates
+
+
+# =============================================================================
+# 2. 기술적 지표 (EMA 8종, 일목균형표, 볼린저밴드 20/2) & 큰 파동 추세선 작도
+# =============================================================================
+def calc_ema_series(closes: List[float], period: int) -> List[float]:
+    n = len(closes)
+    if n == 0:
+        return []
+    alpha = 2.0 / (period + 1.0)
+    out = [0.0] * n
+    out[0] = closes[0]
+    for i in range(1, n):
+        out[i] = closes[i] * alpha + out[i - 1] * (1.0 - alpha)
+    return out
+
+
+def calc_sma_last(values: List[float], period: int, offset: int = 0) -> Optional[float]:
+    end = len(values) - 1 - offset
+    if end < 0:
+        return None
+    start = max(0, end - period + 1)
+    seg = values[start : end + 1]
+    if not seg:
+        return None
+    return sum(seg) / len(seg)
+
+
+def enrich_candles_with_indicators(raw_candles: List[Dict[str, Any]], visible_count: int) -> List[Dict[str, Any]]:
+    """
+    충분한 전체 히스토리로 EMA 8종(5/15/33/56/112/224/448/896), 일목균형표(9,26,52),
+    볼린저밴드(20,2) 상·하한선을 계산한 뒤 화면 표시용 최근 visible_count봉 반환
+    """
+    n = len(raw_candles)
+    if n == 0:
+        return []
+
+    closes = [float(c["c"]) for c in raw_candles]
+    highs = [float(c["h"]) for c in raw_candles]
+    lows = [float(c["l"]) for c in raw_candles]
+
+    ema_map = {p: calc_ema_series(closes, p) for p in EMA_PERIODS}
+
+    tenkan = [0.0] * n
+    kijun = [0.0] * n
+    senkou_a = [0.0] * n
+    senkou_b = [0.0] * n
+    bb_up = [0.0] * n
+    bb_lo = [0.0] * n
+
+    for i in range(n):
+        s9 = max(0, i - 8)
+        tenkan[i] = (max(highs[s9 : i + 1]) + min(lows[s9 : i + 1])) / 2.0
+        s26 = max(0, i - 25)
+        kijun[i] = (max(highs[s26 : i + 1]) + min(lows[s26 : i + 1])) / 2.0
+
+        s20 = max(0, i - 19)
+        seg20 = closes[s20 : i + 1]
+        mean20 = sum(seg20) / len(seg20)
+        var20 = sum((x - mean20) ** 2 for x in seg20) / len(seg20)
+        std20 = math.sqrt(var20)
+        bb_up[i] = mean20 + 2.0 * std20
+        bb_lo[i] = max(0.01, mean20 - 2.0 * std20)
+
+    for i in range(n):
+        shift = max(0, i - 26)
+        senkou_a[i] = (tenkan[shift] + kijun[shift]) / 2.0
+        s52 = max(0, shift - 51)
+        senkou_b[i] = (max(highs[s52 : shift + 1]) + min(lows[s52 : shift + 1])) / 2.0
+
+    def _round_val(v: float) -> Any:
+        return int(round(v)) if v >= 100 else round(v, 2)
+
+    start_idx = max(0, n - visible_count)
+    enriched: List[Dict[str, Any]] = []
+    for i in range(start_idx, n):
+        c = raw_candles[i]
+        row = {
+            "t": c["t"],
+            "o": _round_val(c["o"]),
+            "h": _round_val(c["h"]),
+            "l": _round_val(c["l"]),
+            "c": _round_val(c["c"]),
+            "v": int(c["v"]),
+            "tenkan": _round_val(tenkan[i]),
+            "kijun": _round_val(kijun[i]),
+            "senkouA": _round_val(senkou_a[i]),
+            "senkouB": _round_val(senkou_b[i]),
+            "bbUpper": _round_val(bb_up[i]),
+            "bbLower": _round_val(bb_lo[i]),
+        }
+        for p in EMA_PERIODS:
+            row[f"ema{p}"] = _round_val(ema_map[p][i])
+        enriched.append(row)
+    return enriched
+
+
+def detect_large_wave_trendlines(candles: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], str]:
+    """
+    가능한 큰 파동 기준으로 평행 채널 / 수평 평행 박스권 + 내부 삼각 수렴 패턴을 동시 작도하고
+    현재 종가 기준 'breakout_up' 또는 'breakout_down' 판별
+    """
+    n = len(candles)
+    if n < 12:
+        return [], "breakout_up"
+
+    def _r(v: float) -> Any:
+        return int(round(v)) if v >= 100 else round(v, 2)
+
+    q1_end = max(2, int(n * 0.42))
+    q2_start = max(q1_end + 1, int(n * 0.48))
+    q2_end = max(q2_start + 1, n - 3)
+
+    hi1 = max(range(1, q1_end), key=lambda k: candles[k]["h"])
+    lo1 = min(range(1, q1_end), key=lambda k: candles[k]["l"])
+    hi2 = max(range(q2_start, q2_end), key=lambda k: candles[k]["h"])
+    lo2 = min(range(q2_start, q2_end), key=lambda k: candles[k]["l"])
+
+    all_hi = max(c["h"] for c in candles)
+    all_lo = min(c["l"] for c in candles)
+    span = max(all_hi - all_lo, candles[-1]["c"] * 0.04, 1.0)
+    last_close = float(candles[-1]["c"])
+
+    x_start = min(hi1, lo1)
+    x_end = n - 1
+    patterns: List[Dict[str, Any]] = []
+
+    # 1) 대파동 평행 채널 또는 수평 평행 박스권
+    base_slope = (candles[lo2]["l"] - candles[lo1]["l"]) / max(1, (lo2 - lo1))
+    slope_ratio = abs(base_slope * (x_end - x_start)) / span
+
+    if slope_ratio < 0.12:
+        # 횡보 구간 -> 수평 평행 박스권
+        top_y = max(c["h"] for c in candles[x_start : n - 2])
+        bot_y = min(c["l"] for c in candles[x_start : n - 2])
+        patterns.append({
+            "type": "parallel_horizontal",
+            "label": "대파동 수평 평행 박스권",
+            "upper": {"x1": x_start, "y1": _r(top_y), "x2": x_end, "y2": _r(top_y)},
+            "lower": {"x1": x_start, "y1": _r(bot_y), "x2": x_end, "y2": _r(bot_y)},
+        })
+        macro_res_now = top_y
+        macro_sup_now = bot_y
+    else:
+        max_slope = (span * 0.48) / max(1, (x_end - x_start))
+        base_slope = max(-max_slope, min(max_slope, base_slope))
+        max_diff = -1e18
+        min_diff = 1e18
+        for k in range(x_start, max(x_start + 1, n - 3)):
+            proj = base_slope * (k - x_start)
+            max_diff = max(max_diff, candles[k]["h"] - proj)
+            min_diff = min(min_diff, candles[k]["l"] - proj)
+        u1 = max_diff
+        u2 = max_diff + base_slope * (x_end - x_start)
+        l1 = min_diff
+        l2 = min_diff + base_slope * (x_end - x_start)
+        ch_dir = "상승 평행 채널" if base_slope >= 0 else "하락 평행 채널"
+        patterns.append({
+            "type": "parallel_channel",
+            "label": f"대파동 {ch_dir}",
+            "upper": {"x1": x_start, "y1": _r(u1), "x2": x_end, "y2": _r(u2)},
+            "lower": {"x1": x_start, "y1": _r(l1), "x2": x_end, "y2": _r(l2)},
+        })
+        macro_res_now = u2
+        macro_sup_now = l2
+
+    # 2) 내부 삼각 수렴 패턴 (중복 표시)
+    tri_start = max(1, int(n * 0.34))
+    tri_mid = max(tri_start + 2, int(n * 0.66))
+    t_hi1 = max(range(tri_start, tri_mid), key=lambda k: candles[k]["h"])
+    t_lo1 = min(range(tri_start, tri_mid), key=lambda k: candles[k]["l"])
+
+    sub_end = max(tri_mid + 1, n - 2)
+    t_hi2 = max(range(tri_mid, sub_end), key=lambda k: candles[k]["h"])
+    t_lo2 = min(range(tri_mid, sub_end), key=lambda k: candles[k]["l"])
+
+    u_slope = (candles[t_hi2]["h"] - candles[t_hi1]["h"]) / max(1, (t_hi2 - t_hi1))
+    l_slope = (candles[t_lo2]["l"] - candles[t_lo1]["l"]) / max(1, (t_lo2 - t_lo1))
+    tri_u_end = candles[t_hi1]["h"] + u_slope * (x_end - t_hi1)
+    tri_l_end = candles[t_lo1]["l"] + l_slope * (x_end - t_lo1)
+
+    # 수렴 형태가 성립할 때만 삼각 수렴 추가 (상단이 하단보다 높게 유지)
+    if tri_u_end > tri_l_end:
+        is_up_break = last_close >= tri_u_end * 0.992
+        is_dn_break = last_close <= tri_l_end * 1.008
+        tri_label = "삼각 수렴 상향 돌파" if is_up_break else ("삼각 수렴 하향 이탈" if is_dn_break else "내부 삼각 수렴")
+        patterns.append({
+            "type": "triangle",
+            "label": tri_label,
+            "upper": {"x1": t_hi1, "y1": _r(candles[t_hi1]["h"]), "x2": x_end, "y2": _r(tri_u_end)},
+            "lower": {"x1": t_lo1, "y1": _r(candles[t_lo1]["l"]), "x2": x_end, "y2": _r(tri_l_end)},
+        })
+
+    # 최종 돌파/이탈 방향 판별 (삼각 수렴 상단 돌파 또는 대파동 중심 상단 돌파)
+    mid_level = (macro_res_now + macro_sup_now) / 2.0
+    if last_close >= min(macro_res_now * 0.985, tri_u_end * 0.992) or (
+        last_close > mid_level and last_close >= candles[-2]["c"]
+    ):
+        trend_signal = "breakout_up"
+    else:
+        trend_signal = "breakout_down"
+
+    return patterns, trend_signal
+
+
+# =============================================================================
+# 3. [2단계] 후보군 400~600개 차트 전수 수집 및 장기/스윙 조건 판별
+# =============================================================================
+def fetch_naver_candles(
+    code: str,
+    timeframe: str = "day",
+    lookback_days: int = 1600,
+    delay: float = DEFAULT_REQUEST_DELAY,
+) -> List[Dict[str, Any]]:
+    """네이버 금융 fchart siseJson.naver에서 일/주/월봉 OHLCV 수집"""
+    end_dt = datetime.now()
+    start_dt = end_dt - timedelta(days=lookback_days)
+    url = "https://fchart.stock.naver.com/siseJson.naver"
+    params = {
+        "symbol": code,
+        "requestType": "1",
+        "startTime": start_dt.strftime("%Y%m%d"),
+        "endTime": end_dt.strftime("%Y%m%d"),
+        "timeframe": timeframe,
+    }
+    resp = safe_get(url, params=params, timeout=10.0, retries=2, delay=delay)
+    if not resp:
+        return []
+
+    text = resp.text.strip()
+    try:
+        rows = ast.literal_eval(text)
+    except (SyntaxError, ValueError):
+        return []
+
+    candles: List[Dict[str, Any]] = []
+    for row in rows[1:]:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            continue
+        dt_str = str(row[0]).strip()
+        if len(dt_str) != 8 or not dt_str.isdigit():
+            continue
+        o, h, l, c, v = float(row[1]), float(row[2]), float(row[3]), float(row[4]), int(row[5])
+        if c <= 0 or h <= 0 or l <= 0:
+            continue
+        candles.append({
+            "t": f"{dt_str[:4]}-{dt_str[4:6]}-{dt_str[6:8]}",
+            "o": o,
+            "h": h,
+            "l": l,
+            "c": c,
+            "v": v,
+        })
+    return candles
+
+
+def evaluate_krx_long_stage2(
+    stock: Dict[str, Any],
+    daily_raw: List[Dict[str, Any]],
+    weekly_raw: List[Dict[str, Any]],
+    weekly_signal: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    국내 주식 [장기] 전략 2단계(차트·시총·거래대금) 조건 판별:
+      (A or B or C) and (E or F or G) and H and I and J  (M·N 재무 조건은 3단계에서 최종 검증)
+    """
+    if len(weekly_raw) < 60 or len(daily_raw) < 25:
+        return None
+
+    w_closes = [c["c"] for c in weekly_raw]
+    last_w_close = w_closes[-1]
+
+    w_ma112 = calc_sma_last(w_closes, 112)
+    w_ma224 = calc_sma_last(w_closes, 224)
+    w_ma448 = calc_sma_last(w_closes, 448)
+
+    cond_a = bool(w_ma112 and last_w_close > w_ma112)
+    cond_b = bool(w_ma224 and last_w_close > w_ma224)
+    cond_c = bool(w_ma448 and last_w_close > w_ma448)
+
+    disp112 = (last_w_close / w_ma112 * 100.0) if w_ma112 else 0.0
+    disp224 = (last_w_close / w_ma224 * 100.0) if w_ma224 else 0.0
+    disp448 = (last_w_close / w_ma448 * 100.0) if w_ma448 else 0.0
+
+    cond_e = 90.0 <= disp112 <= 110.0
+    cond_f = 90.0 <= disp224 <= 110.0
+    cond_g = 90.0 <= disp448 <= 110.0
+
+    # H: 시가총액 1,000억 원(100십억 원) 이상
+    mcap_eok = stock["marketCapEok"]
+    cond_h = mcap_eok >= 1000.0
+
+    # I: 20일 평균거래대금 2,000백만 원(20억) ~ 10,000백만 원(100억) (금일 포함)
+    recent20 = daily_raw[-20:]
+    avg20_val_million = (sum(c["c"] * c["v"] for c in recent20) / len(recent20)) / 1_000_000.0
+    cond_i = 2000.0 <= avg20_val_million <= 10000.0
+
+    # J: 52주 최저가 대비 0% ~ 50%
+    recent52w = weekly_raw[-52:]
+    low_52w = min(c["l"] for c in recent52w)
+    from_52w_low_pct = ((last_w_close - low_52w) / low_52w * 100.0) if low_52w > 0 else 999.0
+    cond_j = 0.0 <= from_52w_low_pct <= 50.0
+
+    passed_stage2 = (cond_a or cond_b or cond_c) and (cond_e or cond_f or cond_g) and cond_h and cond_i and cond_j
+    if not passed_stage2:
+        return None
+
+    checks = [
+        {"key": "A", "pass": cond_a, "measured": f"112주 이평 대비 {disp112 - 100:+.1f}%"},
+        {"key": "B", "pass": cond_b, "measured": f"224주 이평 대비 {disp224 - 100:+.1f}%"},
+        {"key": "C", "pass": cond_c, "measured": f"448주 이평 대비 {disp448 - 100:+.1f}%"},
+        {"key": "E", "pass": cond_e, "measured": f"112주 이격도 {disp112:.1f}% (90~110%)"},
+        {"key": "F", "pass": cond_f, "measured": f"224주 이격도 {disp224:.1f}% (90~110%)"},
+        {"key": "G", "pass": cond_g, "measured": f"448주 이격도 {disp448:.1f}% (90~110%)"},
+        {"key": "H", "pass": cond_h, "measured": f"{int(round(mcap_eok / 10)):,}십억 원 (≥100)"},
+        {"key": "I", "pass": cond_i, "measured": f"{int(round(avg20_val_million)):,}백만 원 (2,000~10,000)"},
+        {"key": "J", "pass": cond_j, "measured": f"52주 최저 대비 {from_52w_low_pct:+.1f}%"},
+    ]
+    return {
+        "strategy": "long",
+        "trendSignal": weekly_signal,
+        "checks": checks,
+        "metrics": {
+            "시가총액": fmt_market_cap_kr(mcap_eok),
+            "20일거래대금": f"{int(round(avg20_val_million)):,}백만",
+            "52주저점대비": f"{from_52w_low_pct:+.1f}%",
+        },
+    }
+
+
+def evaluate_krx_swing_stage2(
+    stock: Dict[str, Any],
+    daily_raw: List[Dict[str, Any]],
+    daily_enriched: List[Dict[str, Any]],
+    daily_signal: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    국내 주식 [스윙] 전략 조건 판별:
+      A and (B or C) and D and E and J
+    """
+    if len(daily_raw) < 120 or not daily_enriched:
+        return None
+
+    d_closes = [c["c"] for c in daily_raw]
+    last_close = d_closes[-1]
+
+    ma112 = calc_sma_last(d_closes, 112)
+    ma224 = calc_sma_last(d_closes, 224)
+    ma448 = calc_sma_last(d_closes, 448)
+
+    # A: 112이평 < 224이평 < 448이평
+    cond_a = bool(ma112 and ma224 and ma448 and (ma112 < ma224 < ma448))
+
+    # B: 1봉전 5봉 평균거래량 >= 50,000
+    prev5 = daily_raw[-6:-1]
+    avg5_vol = sum(c["v"] for c in prev5) / max(1, len(prev5))
+    cond_b = 50_000 <= avg5_vol <= 999_999_999
+
+    # C: 5일 평균거래대금(금일 제외) >= 500백만 원
+    avg5_val_million = (sum(c["c"] * c["v"] for c in prev5) / max(1, len(prev5))) / 1_000_000.0
+    cond_c = 500.0 <= avg5_val_million <= 999_999_999
+
+    # D: 0봉전 112이평 < 종가
+    cond_d = bool(ma112 and last_close > ma112)
+
+    # E: 일목균형표 주가 > 선행스팬2
+    last_e = daily_enriched[-1]
+    cond_e = last_close > float(last_e["senkouB"])
+
+    # J: 볼린저밴드(20,2) 종가 >= 상한선
+    cond_j = last_close >= float(last_e["bbUpper"])
+
+    if not (cond_a and (cond_b or cond_c) and cond_d and cond_e and cond_j):
+        return None
+
+    cond_t = daily_signal == "breakout_up"
+    checks = [
+        {"key": "A", "pass": cond_a, "measured": "112이평 < 224이평 < 448이평 역배열 확인"},
+        {"key": "B", "pass": cond_b, "measured": f"5봉 평균거래량 {int(round(avg5_vol)):,}주 (≥50,000)"},
+        {"key": "C", "pass": cond_c, "measured": f"5일 평균거래대금 {int(round(avg5_val_million)):,}백만 원 (≥500)"},
+        {"key": "D", "pass": cond_d, "measured": f"종가 > 112일 이평 ({(last_close / ma112 - 1) * 100:+.1f}%)"},
+        {"key": "E", "pass": cond_e, "measured": f"일목 선행스팬2({int(last_e['senkouB']):,}) 상향 돌파"},
+        {"key": "J", "pass": cond_j, "measured": f"종가 ≥ BB(20,2) 상한선({int(last_e['bbUpper']):,})"},
+        {"key": "T", "pass": cond_t, "measured": "일봉 큰 파동 추세선 상향 돌파" if cond_t else "일봉 지지 추세선 이탈 경계"},
+    ]
+    return {
+        "strategy": "swing",
+        "trendSignal": daily_signal,
+        "checks": checks,
+        "metrics": {
+            "5일거래량": f"{int(round(avg5_vol)):,}주",
+            "5일거래대금": f"{int(round(avg5_val_million)):,}백만",
+            "이평배열": "112<224<448",
+            "선행스팬2": "상향 돌파",
+            "BB(20,2)": "상단 돌파",
+        },
+    }
+
+
+def analyze_single_krx_candidate(stock: Dict[str, Any], delay: float) -> List[Dict[str, Any]]:
+    """[2단계 워커] 단일 후보 종목의 일·주·월봉 수집 및 장기/스윙 판별"""
+    code = stock["code"]
+    # 일봉(약 2.5년 -> 600+봉), 주봉(약 10년 -> 500+봉), 월봉(약 5년 -> 60봉)
+    daily_raw = fetch_naver_candles(code, "day", lookback_days=1050, delay=delay)
+    weekly_raw = fetch_naver_candles(code, "week", lookback_days=3800, delay=delay)
+    if len(daily_raw) < 30 or len(weekly_raw) < 30:
+        return []
+
+    daily_enriched = enrich_candles_with_indicators(daily_raw, VISIBLE_CANDLES["daily"])
+    weekly_enriched = enrich_candles_with_indicators(weekly_raw, VISIBLE_CANDLES["weekly"])
+
+    daily_tl, daily_signal = detect_large_wave_trendlines(daily_enriched)
+    weekly_tl, weekly_signal = detect_large_wave_trendlines(weekly_enriched)
+
+    long_hit = evaluate_krx_long_stage2(stock, daily_raw, weekly_raw, weekly_signal)
+    swing_hit = evaluate_krx_swing_stage2(stock, daily_raw, daily_enriched, daily_signal)
+
+    if not long_hit and not swing_hit:
+        return []
+
+    # 포착된 경우에만 월봉 수집 (불필요한 요청 절약!)
+    monthly_raw = fetch_naver_candles(code, "month", lookback_days=3650, delay=delay)
+    monthly_enriched = enrich_candles_with_indicators(monthly_raw, VISIBLE_CANDLES["monthly"])
+    monthly_tl, _ = detect_large_wave_trendlines(monthly_enriched)
+
+    candles_bundle = {
+        "daily": daily_enriched,
+        "weekly": weekly_enriched,
+        "monthly": monthly_enriched,
+    }
+    trendlines_bundle = {
+        "daily": daily_tl,
+        "weekly": weekly_tl,
+        "monthly": monthly_tl,
+    }
+
+    hits: List[Dict[str, Any]] = []
+    for hit in (long_hit, swing_hit):
+        if not hit:
+            continue
+        hits.append({
+            "stock": stock,
+            "strategy": hit["strategy"],
+            "trendSignal": hit["trendSignal"],
+            "checks": hit["checks"],
+            "metrics": hit["metrics"],
+            "candles": candles_bundle,
+            "trendlines": trendlines_bundle,
+        })
+    return hits
+
+
+def run_stage2_krx_chart_scan(
+    candidates: List[Dict[str, Any]],
+    max_workers: int = DEFAULT_MAX_WORKERS,
+    delay: float = DEFAULT_REQUEST_DELAY,
+) -> List[Dict[str, Any]]:
+    """[2단계] ThreadPoolExecutor(max_workers=5)로 후보군 400~600개 전수 차트 분석"""
+    total = len(candidates)
+    print(f"[2단계] 후보군 {total:,}개 차트 전수 분석 시작 (max_workers={max_workers}, delay={delay}s)...")
+    captured: List[Dict[str, Any]] = []
+    completed = 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(analyze_single_krx_candidate, stock, delay): stock
+            for stock in candidates
+        }
+        for fut in concurrent.futures.as_completed(futures):
+            completed += 1
+            try:
+                hits = fut.result()
+                if hits:
+                    captured.extend(hits)
+            except Exception as exc:
+                st = futures[fut]
+                print(f"  [경고] {st['name']}({st['code']}) 분석 중 오류: {exc}")
+            if completed % 50 == 0 or completed == total:
+                print(f"  [2단계 진행] {completed:,} / {total:,} 완료 (포착 후보: {len(captured)}건)")
+
+    print(f"[2단계] 차트 전수 분석 완료: 총 {len(captured)}건(장기+스윙) 포착")
+    return captured
+
+
+# =============================================================================
+# 4. [3단계] 최종 포착 종목 상세 재무제표 & 구글 뉴스(호재/악재) 수집
+# =============================================================================
+def fetch_naver_financials(code: str, delay: float = DEFAULT_REQUEST_DELAY) -> Optional[Dict[str, Any]]:
+    """네이버 금융 기업실적분석(최근 3개년 + 최근 분기) 파싱"""
+    url = f"https://finance.naver.com/item/main.naver?code={code}"
+    resp = safe_get(url, timeout=10.0, retries=2, delay=delay)
+    if not resp:
+        return None
+
+    html = resp.content.decode("cp949", errors="ignore")
+    soup = BeautifulSoup(html, BS_PARSER)
+    table = soup.select_one("div.section.cop_analysis table.tb_type1_ifrs")
+    if not table:
+        return None
+
+    # 헤더 기간 추출 (연간 4열 + 분기 6열 구조 -> 최근 연간 3개 + 최근 분기 1개 선택)
+    header_rows = table.select("thead tr")
+    if len(header_rows) < 2:
+        return None
+    date_ths = [th.get_text(" ", strip=True) for th in header_rows[1].select("th")]
+    if len(date_ths) < 5:
+        return None
+
+    # 연간 컬럼(0~3 중 실적 확정치 위주 최근 3개) + 분기 컬럼(4~ 중 최근 확정 1개)
+    annual_idxs = [i for i in range(min(4, len(date_ths))) if "(E)" not in date_ths[i]]
+    if len(annual_idxs) < 3:
+        annual_idxs = list(range(min(3, len(date_ths))))
+    annual_idxs = annual_idxs[-3:]
+
+    quarter_idxs = [i for i in range(4, len(date_ths)) if "(E)" not in date_ths[i]]
+    q_idx = quarter_idxs[-1] if quarter_idxs else (4 if len(date_ths) > 4 else annual_idxs[-1])
+    selected_idxs = annual_idxs + [q_idx]
+    periods = [date_ths[i].replace(" ", "") for i in selected_idxs]
+
+    target_rows = [
+        ("매출액", "매출액", "억 원", None),
+        ("영업이익", "영업이익", "억 원", None),
+        ("당기순이익", "당기순이익", "억 원", None),
+        ("순이익률", "순이익률", "%", "netMargin"),
+        ("부채비율", "부채비율", "%", "debtRatio"),
+        ("PER(배)", "PER", "배", None),
+        ("PBR(배)", "PBR", "배", None),
+        ("ROE(지배주주)", "ROE", "%", None),
+    ]
+
+    parsed_map: Dict[str, List[str]] = {}
+    for tr in table.select("tbody tr"):
+        th = tr.select_one("th")
+        if not th:
+            continue
+        label = th.get_text(" ", strip=True)
+        tds = [td.get_text(" ", strip=True) or "-" for td in tr.select("td")]
+        if len(tds) >= max(selected_idxs) + 1:
+            parsed_map[label] = [tds[i] for i in selected_idxs]
+
+    rows_out: List[Dict[str, Any]] = []
+    latest_net_margin: Optional[float] = None
+    latest_debt_ratio: Optional[float] = None
+
+    for naver_key, disp_name, unit, check_key in target_rows:
+        vals = None
+        for k, v in parsed_map.items():
+            if naver_key.split("(")[0] in k:
+                vals = v
+                break
+        if vals is None:
+            vals = ["-"] * len(selected_idxs)
+
+        formatted_vals = []
+        for v in vals:
+            if unit == "%" and v != "-" and not v.endswith("%"):
+                formatted_vals.append(f"{v}%")
+            else:
+                formatted_vals.append(v)
+
+        row_obj: Dict[str, Any] = {
+            "name": disp_name,
+            "unit": unit,
+            "values": formatted_vals,
+        }
+        if check_key:
+            row_obj["check"] = check_key
+            # 최근 결산(연간 마지막 열 인덱스 2, 없으면 분기 열) 수치 추출
+            num_v = parse_number(vals[2] if len(vals) > 2 and vals[2] != "-" else vals[-1])
+            if check_key == "netMargin":
+                latest_net_margin = num_v
+            elif check_key == "debtRatio":
+                latest_debt_ratio = num_v
+        rows_out.append(row_obj)
+
+    return {
+        "periods": periods,
+        "latestNetMargin": round(latest_net_margin, 2) if latest_net_margin is not None else 0.0,
+        "latestDebtRatio": round(latest_debt_ratio, 2) if latest_debt_ratio is not None else 999.0,
+        "rows": rows_out,
+    }
+
+
+def fetch_google_news_rss(query: str, max_items: int = 8, delay: float = DEFAULT_REQUEST_DELAY) -> List[Dict[str, str]]:
+    """구글 뉴스 한국어 RSS 수집"""
+    url = (
+        "https://news.google.com/rss/search"
+        f"?q={urllib.parse.quote(query)}&hl=ko&gl=KR&ceid=KR:ko"
+    )
+    resp = safe_get(url, timeout=8.0, retries=1, delay=delay)
+    if not resp:
+        return []
+
+    items: List[Dict[str, str]] = []
+    try:
+        root = ET.fromstring(resp.content)
+    except ET.ParseError:
+        return []
+
+    for item in root.findall("./channel/item")[:max_items]:
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        pub_raw = (item.findtext("pubDate") or "").strip()
+        source_el = item.find("source")
+        source = source_el.text.strip() if source_el is not None and source_el.text else "Google News"
+
+        # 제목 끝 " - 언론사" 분리
+        if " - " in title:
+            title_parts = title.rsplit(" - ", 1)
+            title = title_parts[0].strip()
+            if source == "Google News":
+                source = title_parts[1].strip()
+
+        date_short = datetime.now().strftime("%m/%d")
+        pub_fmt = datetime.now().strftime("%m-%d %H:%M")
+        if pub_raw:
+            try:
+                from email.utils import parsedate_to_datetime
+                dt = parsedate_to_datetime(pub_raw)
+                date_short = dt.strftime("%m/%d")
+                pub_fmt = dt.strftime("%m-%d %H:%M")
+            except Exception:
+                pass
+
+        items.append({
+            "title": title,
+            "source": f"Google News · {source}",
+            "date": date_short,
+            "publishedAt": pub_fmt,
+            "url": link,
+        })
+    return items
+
+
+def build_asset_news_summary(name: str, market: str, delay: float = DEFAULT_REQUEST_DELAY) -> Dict[str, Any]:
+    """종목별 구글 뉴스 수집 후 상승 요인(호재) / 하락 요인(악재·리스크) 2단 분류"""
+    suffix = "주가 OR 실적 OR 공시" if market == "krx" else "코인 OR 시세 OR 전망"
+    raw_items = fetch_google_news_rss(f'"{name}" ({suffix})', max_items=10, delay=delay)
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    bullish: List[Dict[str, str]] = []
+    bearish: List[Dict[str, str]] = []
+
+    for it in raw_items:
+        title = it["title"]
+        bull_score = sum(1 for kw in BULLISH_KEYWORDS if kw in title)
+        bear_score = sum(1 for kw in BEARISH_KEYWORDS if kw in title)
+        entry = {
+            "tag": "호재" if bull_score >= bear_score else "리스크",
+            "date": it["date"],
+            "text": title,
+        }
+        if bear_score > bull_score and len(bearish) < 3:
+            bearish.append(entry)
+        elif len(bullish) < 3:
+            bullish.append(entry)
+        elif len(bearish) < 3:
+            entry["tag"] = "체크"
+            bearish.append(entry)
+
+    if not bullish:
+        bullish.append({
+            "tag": "이슈",
+            "date": datetime.now().strftime("%m/%d"),
+            "text": f"{name} 관련 최근 주요 호재 공시/뉴스가 집계 중입니다.",
+        })
+    if not bearish:
+        bearish.append({
+            "tag": "리스크",
+            "date": datetime.now().strftime("%m/%d"),
+            "text": "단기 급등락에 따른 변동성 및 시장 수급 변화 유의 필요",
+        })
+
+    return {
+        "updatedAt": today,
+        "bullish": bullish[:3],
+        "bearish": bearish[:3],
+    }
+
+
+def run_stage3_krx_enrichment(
+    captured_hits: List[Dict[str, Any]],
+    history: Dict[str, Any],
+    delay: float = DEFAULT_REQUEST_DELAY,
+) -> List[Dict[str, Any]]:
+    """
+    [3단계] 최종 포착 종목에 대해서만 상세 재무제표 + 구글 뉴스(호재/악재) 수집
+            및 장기 전략 재무 조건(M: 순이익률≥0%, N: 부채비율≤100%) 최종 검증
+    """
+    print(f"[3단계] 최종 포착 후보 {len(captured_hits)}건 상세 재무제표 및 구글 뉴스 수집 시작...")
+    fin_cache: Dict[str, Optional[Dict[str, Any]]] = {}
+    news_cache: Dict[str, Dict[str, Any]] = {}
+
+    final_stocks: List[Dict[str, Any]] = []
+    prev_krx_streaks: Dict[str, int] = history.get("krx", {})
+
+    for hit in captured_hits:
+        st = hit["stock"]
+        code = st["code"]
+        strat = hit["strategy"]
+
+        if code not in fin_cache:
+            fin_cache[code] = fetch_naver_financials(code, delay=delay)
+        fin = fin_cache[code]
+
+        checks = list(hit["checks"])
+        metrics = dict(hit["metrics"])
+
+        if strat == "long":
+            net_margin = fin["latestNetMargin"] if fin else -1.0
+            debt_ratio = fin["latestDebtRatio"] if fin else 999.0
+            cond_m = fin is not None and net_margin >= 0.0
+            cond_n = fin is not None and debt_ratio <= 100.0
+            # 장기 전략 재무 필수 조건 M & N 최종 통과 여부 확인
+            if not (cond_m and cond_n):
+                continue
+
+            cond_t = hit["trendSignal"] == "breakout_up"
+            checks.extend([
+                {"key": "M", "pass": cond_m, "measured": f"순이익률 {net_margin:.1f}% (≥0%)"},
+                {"key": "N", "pass": cond_n, "measured": f"부채비율 {debt_ratio:.1f}% (≤100%)"},
+                {"key": "T", "pass": cond_t, "measured": "주봉 큰 파동 추세선 상향 돌파" if cond_t else "주봉 지지 추세선 이탈 경계"},
+            ])
+            metrics["순이익률"] = f"{net_margin:.1f}%"
+            metrics["부채비율"] = f"{debt_ratio:.1f}%"
+
+        if code not in news_cache:
+            news_cache[code] = build_asset_news_summary(st["name"], "krx", delay=delay)
+
+        hist_key = f"{strat}:{code}"
+        prev_days = prev_krx_streaks.get(hist_key, 0)
+        if prev_days <= 0:
+            status_type = "NEW"
+            streak_days = 1
+        else:
+            status_type = "STREAK"
+            streak_days = prev_days + 1
+
+        asset_obj: Dict[str, Any] = {
+            "id": f"krx-{strat}-{code}",
+            "market": "krx",
+            "strategy": strat,
+            "name": st["name"],
+            "code": code,
+            "price": st["price"],
+            "changeAmt": st["changeAmt"],
+            "changePct": st["changePct"],
+            "statusType": status_type,
+            "streakDays": streak_days,
+            "trendSignal": hit["trendSignal"],
+            "metrics": metrics,
+            "checks": checks,
+            "newsSummary": news_cache[code],
+            "candles": hit["candles"],
+            "trendlines": hit["trendlines"],
+        }
+        if fin is not None:
+            asset_obj["financials"] = fin
+        final_stocks.append(asset_obj)
+
+    print(f"[3단계] 최종 국내 주식 포착 확정: 총 {len(final_stocks)}건")
+    return final_stocks
+
+
+# =============================================================================
+# 5. 업비트(코인) 스캐너 (거래량 조건 제외) & 시장 온도계 & 글로벌 구글 뉴스
+# =============================================================================
+def fetch_upbit_candles(market_code: str, unit: str, count: int, delay: float = 0.12) -> List[Dict[str, Any]]:
+    endpoint_map = {
+        "daily": "https://api.upbit.com/v1/candles/days",
+        "weekly": "https://api.upbit.com/v1/candles/weeks",
+        "monthly": "https://api.upbit.com/v1/candles/months",
+    }
+    url = endpoint_map[unit]
+    collected: List[Dict[str, Any]] = []
+    to_param: Optional[str] = None
+
+    while len(collected) < count:
+        batch = min(200, count - len(collected))
+        params: Dict[str, Any] = {"market": market_code, "count": batch}
+        if to_param:
+            params["to"] = to_param
+        resp = safe_get(url, params=params, timeout=10.0, retries=2, delay=delay)
+        if not resp:
+            break
+        arr = resp.json()
+        if not isinstance(arr, list) or not arr:
+            break
+        collected.extend(arr)
+        to_param = arr[-1].get("candle_date_time_utc")
+        if len(arr) < batch:
+            break
+
+    collected.reverse()
+    out: List[Dict[str, Any]] = []
+    for row in collected:
+        dt = str(row.get("candle_date_time_kst", ""))[:10]
+        if not dt:
+            continue
+        out.append({
+            "t": dt,
+            "o": float(row["opening_price"]),
+            "h": float(row["high_price"]),
+            "l": float(row["low_price"]),
+            "c": float(row["trade_price"]),
+            "v": float(row["candle_acc_trade_volume"]),
+        })
+    return out
+
+
+def scan_upbit_markets(history: Dict[str, Any], top_n: int = 40) -> List[Dict[str, Any]]:
+    """업비트 원화 마켓 스캔 (거래량/거래대금 조건 제외하고 장기/스윙 판별)"""
+    print("[업비트] 원화 마켓 종목 목록 수집 중...")
+    resp = safe_get("https://api.upbit.com/v1/market/all", params={"isDetails": "false"}, delay=0.1)
+    if not resp:
+        return []
+    krw_markets = [m for m in resp.json() if str(m.get("market", "")).startswith("KRW-")]
+    if not krw_markets:
+        return []
+
+    name_map = {m["market"]: m["korean_name"] for m in krw_markets}
+    codes_csv = ",".join(m["market"] for m in krw_markets)
+    t_resp = safe_get("https://api.upbit.com/v1/ticker", params={"markets": codes_csv}, delay=0.1)
+    if not t_resp:
+        return []
+
+    tickers = sorted(t_resp.json(), key=lambda x: float(x.get("acc_trade_price_24h", 0)), reverse=True)[:top_n]
+    prev_upbit_streaks: Dict[str, int] = history.get("upbit", {})
+    results: List[Dict[str, Any]] = []
+
+    for tk in tickers:
+        m_code = tk["market"]
+        k_name = name_map.get(m_code, m_code)
+        daily_raw = fetch_upbit_candles(m_code, "daily", 260, delay=0.11)
+        weekly_raw = fetch_upbit_candles(m_code, "weekly", 200, delay=0.11)
+        if len(daily_raw) < 60 or len(weekly_raw) < 30:
+            continue
+
+        daily_enr = enrich_candles_with_indicators(daily_raw, VISIBLE_CANDLES["daily"])
+        weekly_enr = enrich_candles_with_indicators(weekly_raw, VISIBLE_CANDLES["weekly"])
+        daily_tl, daily_sig = detect_large_wave_trendlines(daily_enr)
+        weekly_tl, weekly_sig = detect_large_wave_trendlines(weekly_enr)
+
+        d_closes = [c["c"] for c in daily_raw]
+        w_closes = [c["c"] for c in weekly_raw]
+        last_c = d_closes[-1]
+
+        # [업비트 장기] (거래량 조건 제외): (A or B or C) and (E or F or G) and J
+        w_ma112 = calc_sma_last(w_closes, 112)
+        w_ma224 = calc_sma_last(w_closes, 224)
+        w_ma448 = calc_sma_last(w_closes, 448)
+        la = bool(w_ma112 and last_c > w_ma112)
+        lb = bool(w_ma224 and last_c > w_ma224)
+        lc = bool(w_ma448 and last_c > w_ma448)
+        d112 = (last_c / w_ma112 * 100.0) if w_ma112 else 0.0
+        d224 = (last_c / w_ma224 * 100.0) if w_ma224 else 0.0
+        d448 = (last_c / w_ma448 * 100.0) if w_ma448 else 0.0
+        le, lf, lg = (90.0 <= d112 <= 110.0), (90.0 <= d224 <= 110.0), (90.0 <= d448 <= 110.0)
+        low52 = min(c["l"] for c in weekly_raw[-52:])
+        from52 = ((last_c - low52) / low52 * 100.0) if low52 > 0 else 999.0
+        lj = 0.0 <= from52 <= 50.0
+        long_pass = (la or lb or lc) and (le or lf or lg) and lj
+
+        # [업비트 스윙] (거래량 B, C 제외): A and D and E and J
+        d_ma112 = calc_sma_last(d_closes, 112)
+        d_ma224 = calc_sma_last(d_closes, 224)
+        d_ma448 = calc_sma_last(d_closes, 448)
+        sa = bool(d_ma112 and d_ma224 and d_ma448 and (d_ma112 < d_ma224 < d_ma448))
+        sd = bool(d_ma112 and last_c > d_ma112)
+        se = last_c > float(daily_enr[-1]["senkouB"])
+        sj = last_c >= float(daily_enr[-1]["bbUpper"])
+        swing_pass = sa and sd and se and sj
+
+        if not (long_pass or swing_pass):
+            continue
+
+        monthly_raw = fetch_upbit_candles(m_code, "monthly", 36, delay=0.11)
+        monthly_enr = enrich_candles_with_indicators(monthly_raw, VISIBLE_CANDLES["monthly"])
+        monthly_tl, _ = detect_large_wave_trendlines(monthly_enr)
+        news_summary = build_asset_news_summary(k_name, "upbit", delay=0.05)
+
+        chg_pct = round(float(tk.get("signed_change_rate", 0.0)) * 100.0, 2)
+        chg_amt = float(tk.get("signed_change_price", 0.0))
+        price_val = int(round(last_c)) if last_c >= 100 else round(last_c, 2)
+
+        for strat, passed in (("long", long_pass), ("swing", swing_pass)):
+            if not passed:
+                continue
+            sig = weekly_sig if strat == "long" else daily_sig
+            hkey = f"{strat}:{m_code}"
+            prev_d = prev_upbit_streaks.get(hkey, 0)
+            status_type = "NEW" if prev_d <= 0 else "STREAK"
+            streak_days = 1 if prev_d <= 0 else prev_d + 1
+
+            if strat == "long":
+                checks = [
+                    {"key": "A", "pass": la, "measured": f"주봉 112이평 대비 {d112 - 100:+.1f}%"},
+                    {"key": "B", "pass": lb, "measured": f"주봉 224이평 대비 {d224 - 100:+.1f}%"},
+                    {"key": "C", "pass": lc, "measured": f"주봉 448이평 대비 {d448 - 100:+.1f}%"},
+                    {"key": "E", "pass": le, "measured": f"112주 이격도 {d112:.1f}%"},
+                    {"key": "F", "pass": lf, "measured": f"224주 이격도 {d224:.1f}%"},
+                    {"key": "G", "pass": lg, "measured": f"448주 이격도 {d448:.1f}%"},
+                    {"key": "J", "pass": lj, "measured": f"52주 최저 대비 {from52:+.1f}%"},
+                    {"key": "T", "pass": sig == "breakout_up", "measured": "주봉 추세선 상향 돌파" if sig == "breakout_up" else "주봉 지지선 이탈"},
+                ]
+                metrics = {"52주저점대비": f"{from52:+.1f}%", "주봉이격(112)": f"{d112:.1f}%", "추세상태": "돌파" if sig == "breakout_up" else "이탈"}
+            else:
+                checks = [
+                    {"key": "A", "pass": sa, "measured": "112 < 224 < 448 역배열 확인"},
+                    {"key": "D", "pass": sd, "measured": "일봉 종가 > 112일 이평"},
+                    {"key": "E", "pass": se, "measured": "일목균형표 선행스팬2 상향 돌파"},
+                    {"key": "J", "pass": sj, "measured": "볼린저밴드(20,2) 상한선 이상"},
+                    {"key": "T", "pass": sig == "breakout_up", "measured": "일봉 추세선 상향 돌파" if sig == "breakout_up" else "일봉 지지선 이탈"},
+                ]
+                metrics = {"이평배열": "112<224<448", "선행스팬2": "상향 돌파", "BB(20,2)": "상단 돌파"}
+
+            results.append({
+                "id": f"upbit-{strat}-{m_code}",
+                "market": "upbit",
+                "strategy": strat,
+                "name": k_name,
+                "code": m_code,
+                "price": price_val,
+                "changeAmt": int(round(chg_amt)) if abs(chg_amt) >= 10 else round(chg_amt, 2),
+                "changePct": chg_pct,
+                "statusType": status_type,
+                "streakDays": streak_days,
+                "trendSignal": sig,
+                "metrics": metrics,
+                "checks": checks,
+                "newsSummary": news_summary,
+                "candles": {"daily": daily_enr, "weekly": weekly_enr, "monthly": monthly_enr},
+                "trendlines": {"daily": daily_tl, "weekly": weekly_tl, "monthly": monthly_tl},
+            })
+
+    print(f"[업비트] 스캔 완료: 총 {len(results)}건 포착")
+    return results
+
+
+def fetch_market_thermometer(fallback_market: Dict[str, Any]) -> Dict[str, Any]:
+    """최상단 시장 온도계 지표(KOSPI, KOSDAQ, USD/KRW, BTC, 김프, 공포·탐욕) 갱신"""
+    m = json.loads(json.dumps(fallback_market))
+
+    # 코스피 / 코스닥
+    for key, code in (("kospi", "KOSPI"), ("kosdaq", "KOSDAQ")):
+        resp = safe_get(f"https://finance.naver.com/sise/sise_index.naver?code={code}", delay=0.05)
+        if resp:
+            soup = BeautifulSoup(resp.content.decode("cp949", errors="ignore"), "html.parser")
+            now_el = soup.select_one("#now_value")
+            chg_el = soup.select_one("#change_value_and_rate")
+            if now_el and chg_el:
+                val = parse_number(now_el.get_text(strip=True))
+                nums = re.findall(r"[\-+]?\d[\d.,]*", chg_el.get_text(" ", strip=True))
+                if val and len(nums) >= 2:
+                    chg_v = parse_number(nums[0]) or 0.0
+                    chg_p = parse_number(nums[1]) or 0.0
+                    if chg_p < 0:
+                        chg_v = -abs(chg_v)
+                    m[key] = {"value": round(val, 2), "change": round(chg_v, 2), "changePct": round(chg_p, 2)}
+
+    # 업비트 BTC 시세
+    btc_resp = safe_get("https://api.upbit.com/v1/ticker", params={"markets": "KRW-BTC"}, delay=0.05)
+    if btc_resp:
+        arr = btc_resp.json()
+        if isinstance(arr, list) and arr:
+            m["btc"]["krw"] = int(round(float(arr[0]["trade_price"])))
+            m["btc"]["changePct"] = round(float(arr[0]["signed_change_rate"]) * 100.0, 2)
+
+    # 공포·탐욕 지수 (Alternative.me)
+    fg_resp = safe_get("https://api.alternative.me/fng/?limit=1", delay=0.05)
+    if fg_resp:
+        data = fg_resp.json().get("data", [])
+        if data:
+            v = int(data[0]["value"])
+            lbl = "극단적 탐욕" if v >= 75 else ("탐욕" if v >= 55 else ("중립" if v >= 45 else ("공포" if v >= 25 else "극단적 공포")))
+            m["fearGreed"] = {"value": v, "label": lbl}
+
+    return m
+
+
+def fetch_global_google_news(fallback_news: Dict[str, Any], update_morning: bool = False) -> Dict[str, Any]:
+    news_out = json.loads(json.dumps(fallback_news))
+    stock_feed = fetch_google_news_rss("코스피 OR 코스닥 OR 미국증시 OR 반도체", max_items=6, delay=0.05)
+    crypto_feed = fetch_google_news_rss("비트코인 OR 업비트 OR 이더리움 OR 솔라나", max_items=6, delay=0.05)
+
+    realtime: List[Dict[str, str]] = []
+    for it in stock_feed[:4]:
+        realtime.append({
+            "category": "stock",
+            "title": it["title"],
+            "summary": "",
+            "source": it["source"],
+            "publishedAt": it["publishedAt"],
+            "url": it["url"],
+        })
+    for it in crypto_feed[:4]:
+        realtime.append({
+            "category": "crypto",
+            "title": it["title"],
+            "summary": "",
+            "source": it["source"],
+            "publishedAt": it["publishedAt"],
+            "url": it["url"],
+        })
+    if realtime:
+        news_out["realtimeFallback"] = realtime
+
+    if update_morning:
+        ts_kst = now_kst().strftime("%Y-%m-%d 08:00 KST")
+        news_out["morningSummary"] = {
+            "updatedAt": ts_kst,
+            "scheduleNote": "매일 08:00 기준",
+            "stocks": [
+                {
+                    "title": it["title"],
+                    "summary": f"{it['source']}에서 집계된 밤사이 주요 증시 헤드라인입니다.",
+                    "source": it["source"],
+                    "time": "08:00 기준",
+                    "url": it["url"],
+                }
+                for it in stock_feed[:4]
+            ] or news_out["morningSummary"]["stocks"],
+            "crypto": [
+                {
+                    "title": it["title"],
+                    "summary": f"{it['source']}에서 집계된 밤사이 주요 암호화폐 헤드라인입니다.",
+                    "source": it["source"],
+                    "time": "08:00 기준",
+                    "url": it["url"],
+                }
+                for it in crypto_feed[:4]
+            ] or news_out["morningSummary"]["crypto"],
+        }
+    return news_out
+
+
+# =============================================================================
+# 6. HTML 대시보드 AGENT_DATA 추출/교체 및 연속 포착 히스토리 관리
+# =============================================================================
+def load_history() -> Dict[str, Any]:
+    if HISTORY_PATH.exists():
+        try:
+            return json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"krx": {}, "upbit": {}}
+
+
+def save_history(krx_stocks: List[Dict[str, Any]], upbit_coins: List[Dict[str, Any]]) -> None:
+    payload = {
+        "updatedAt": datetime.now().isoformat(timespec="seconds"),
+        "krx": {f"{s['strategy']}:{s['code']}": int(s.get("streakDays", 1)) for s in krx_stocks},
+        "upbit": {f"{c['strategy']}:{c['code']}": int(c.get("streakDays", 1)) for c in upbit_coins},
+    }
+    HISTORY_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def extract_existing_agent_data(html_text: str) -> Dict[str, Any]:
+    m = re.search(
+        r"/\* === AGENT_DATA_START === \*/\s*const AGENT_DATA = (\{.*?\});\s*/\* === AGENT_DATA_END === \*/",
+        html_text,
+        flags=re.S,
+    )
+    if not m:
+        raise ValueError("HTML 파일에서 AGENT_DATA_START ~ AGENT_DATA_END 구간을 찾을 수 없습니다.")
+    return json.loads(m.group(1))
+
+
+def inject_agent_data_into_html(html_path: Path, agent_data: Dict[str, Any]) -> None:
+    html_text = html_path.read_text(encoding="utf-8")
+    json_str = json.dumps(agent_data, ensure_ascii=False, separators=(",", ":"))
+    new_block = (
+        "/* === AGENT_DATA_START === */\n"
+        f"const AGENT_DATA = {json_str};\n"
+        "/* === AGENT_DATA_END === */"
+    )
+    updated, count = re.subn(
+        r"/\* === AGENT_DATA_START === \*/.*?/\* === AGENT_DATA_END === \*/",
+        lambda _: new_block,
+        html_text,
+        count=1,
+        flags=re.S,
+    )
+    if count != 1:
+        raise RuntimeError("AGENT_DATA 블록 교체에 실패했습니다.")
+    html_path.write_text(updated, encoding="utf-8")
+    print(f"[완료] {html_path} 갱신 성공 ({html_path.stat().st_size / 1024:.1f} KB)")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="투자 에이전트 대시보드 전 종목 3단계 스캔 & 갱신")
+    parser.add_argument("--html", type=Path, default=DEFAULT_HTML_PATH, help="대상 HTML 파일 경로 (기본: index.html)")
+    parser.add_argument("--krx-only", action="store_true", help="국내 주식만 갱신")
+    parser.add_argument("--upbit-only", action="store_true", help="업비트만 갱신")
+    parser.add_argument("--news-only", action="store_true", help="시장 지표 및 구글 뉴스만 갱신")
+    parser.add_argument("--morning-news", action="store_true", help="오전 8시 밤사이 핵심 뉴스 요약도 함께 갱신")
+    parser.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS, help="2단계 스레드 수 (기본: 5)")
+    parser.add_argument("--delay", type=float, default=DEFAULT_REQUEST_DELAY, help="요청 간 딜레이 초 (기본: 0.05)")
+    parser.add_argument(
+        "--min-trading-value",
+        type=int,
+        default=MIN_DAILY_TRADING_VALUE,
+        help="1단계 최소 일 거래대금 원 (기본: 10억 원)",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="HTML을 덮어쓰지 않고 스캔 결과만 요약 출력")
+    args = parser.parse_args()
+
+    if not args.html.exists():
+        print(f"[오류] HTML 파일을 찾을 수 없습니다: {args.html}", file=sys.stderr)
+        raise SystemExit(1)
+
+    t0 = time.time()
+    html_text = args.html.read_text(encoding="utf-8")
+    agent_data = extract_existing_agent_data(html_text)
+    history = load_history()
+
+    run_krx = (not args.upbit_only) and (not args.news_only)
+    run_upbit = (not args.krx_only) and (not args.news_only)
+
+    # 1. 최상단 시장 온도계 갱신
+    agent_data["market"] = fetch_market_thermometer(agent_data["market"])
+
+    # 2. 국내 주식 3단계 전 종목 스캔
+    if run_krx:
+        candidates = fetch_krx_universe_and_filter(min_trading_value=args.min_trading_value)
+        stage2_hits = run_stage2_krx_chart_scan(
+            candidates,
+            max_workers=args.max_workers,
+            delay=args.delay,
+        )
+        final_krx = run_stage3_krx_enrichment(stage2_hits, history, delay=args.delay)
+        if final_krx:
+            agent_data["krxStocks"] = final_krx
+        else:
+            print("[안내] 당일 조건 충족 국내 주식 0건")
+            agent_data["krxStocks"] = []
+        agent_data["meta"]["krxUpdatedAt"] = now_kst().strftime("%Y-%m-%d %H:%M")
+
+    # 3. 업비트 스캔
+    if run_upbit:
+        final_upbit = scan_upbit_markets(history)
+        if final_upbit:
+            agent_data["upbitCoins"] = final_upbit
+        agent_data["meta"]["upbitUpdatedAt"] = now_kst().strftime("%Y-%m-%d %H:%M")
+
+    # 4. 구글 뉴스 요약/실시간 폴백 갱신
+    agent_data["news"] = fetch_global_google_news(agent_data["news"], update_morning=args.morning_news)
+
+    elapsed = time.time() - t0
+    krx_long = sum(1 for s in agent_data["krxStocks"] if s["strategy"] == "long")
+    krx_swing = sum(1 for s in agent_data["krxStocks"] if s["strategy"] == "swing")
+    print(
+        f"[요약] 소요 시간 {elapsed:.1f}초 | 국내 주식 {len(agent_data['krxStocks'])}건 "
+        f"(장기 {krx_long} / 스윙 {krx_swing}) | 업비트 {len(agent_data['upbitCoins'])}건"
+    )
+
+    if args.dry_run:
+        print("[Dry-Run] HTML 파일은 수정하지 않았습니다.")
+        return
+
+    save_history(agent_data["krxStocks"], agent_data["upbitCoins"])
+    inject_agent_data_into_html(args.html, agent_data)
+
+
+if __name__ == "__main__":
+    main()
