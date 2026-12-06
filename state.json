@@ -1,6 +1,6 @@
 {
-  "updatedAt": "2026-12-06T10:12:20+09:00",
-  "lastMode": "crypto",
+  "updatedAt": "2026-12-07T08:44:16+09:00",
+  "lastMode": "morning",
   "krx": {
     "swing:158430": 2,
     "swing:115500": 2,
@@ -46,7 +46,6 @@
     "swing:317120": 2
   },
   "upbit": {
-    "swing:KRW-CKB": 2,
-    "swing:KRW-ALGO": 2
+    "swing:KRW-ALGO": 3
   }
 }
