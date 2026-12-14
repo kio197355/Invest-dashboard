@@ -1,6 +1,6 @@
 {
-  "updatedAt": "2026-12-14T08:58:01+09:00",
-  "lastMode": "morning",
+  "updatedAt": "2026-12-14T10:42:50+09:00",
+  "lastMode": "crypto",
   "krx": {
     "swing:025770": 5,
     "swing:304100": 4,
@@ -46,5 +46,7 @@
     "long:005180": 1,
     "long:085910": 1
   },
-  "upbit": {}
+  "upbit": {
+    "swing:KRW-TAIKO": 1
+  }
 }
