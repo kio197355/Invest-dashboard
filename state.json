@@ -1,6 +1,6 @@
 {
-  "updatedAt": "2026-12-26T08:32:13+09:00",
-  "lastMode": "morning",
+  "updatedAt": "2026-12-26T09:59:40+09:00",
+  "lastMode": "crypto",
   "krx": {
     "swing:211270": 4,
     "long:241520": 5,
@@ -48,5 +48,7 @@
     "long:005880": 1,
     "long:085910": 1
   },
-  "upbit": {}
+  "upbit": {
+    "swing:KRW-XCN": 1
+  }
 }
