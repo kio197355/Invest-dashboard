@@ -1,6 +1,6 @@
 {
-  "updatedAt": "2027-01-02T03:52:23+09:00",
-  "lastMode": "all",
+  "updatedAt": "2027-01-02T12:16:11+09:00",
+  "lastMode": "morning",
   "krx": {
     "swing:207940": 3,
     "swing:450080": 4,
@@ -49,7 +49,6 @@
     "long:101490": 4
   },
   "upbit": {
-    "swing:KRW-COW": 1,
-    "long:KRW-TRX": 1
+    "long:KRW-TRX": 2
   }
 }
